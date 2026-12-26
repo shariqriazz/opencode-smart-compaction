@@ -2,9 +2,10 @@ import type { Plugin } from "@opencode/plugin";
 import { cacheHitRatio, cacheReusePlan, createCacheTracker, type GenerationTokenStats } from "./cache.ts";
 import { buildCheckpoint, completeSummary, isCompleteSummary, stripAppendedState } from "./checkpoint.ts";
 import { subscribe } from "./events.ts";
-import { getGitEngineeringState } from "./git-state.ts";
+import { getSessionGitState } from "./git-state.ts";
 import { createModelLimits, modelKey, modelLabel, type ModelRef } from "./model-limits.ts";
-import { adaptKeptMessages, keptMessages, readMaxRecentTokens, trimRecentContext } from "./recent.ts";
+import { createPrefixStore } from "./prefix.ts";
+import { adaptKeptMessages, coveredRecent, keptMessages, readMaxRecentTokens, trimRecentContext } from "./recent.ts";
 import { parseCheckpoint, readSessionFacts } from "./session.ts";
 import { createShellTracker } from "./shells.ts";
 import {
@@ -89,7 +90,8 @@ export default {
     const cacheReuse = ctx.options.cacheReuse !== false;
     const cache = createCacheTracker();
     const limits = createModelLimits(ctx);
-    const inFlight = new Map<string, { maxTokens: number; prompt: string; model: string }>();
+    const prefixes = createPrefixStore();
+    const inFlight = new Map<string, { maxTokens: number; prompt: string; model: string; prefixRestored?: boolean }>();
 
     await ctx.session.hook("compaction", async (event) => {
       if (event.result) return;
@@ -101,11 +103,12 @@ export default {
         const kept = context && maxRecentTokens > 0 ? keptMessages(event.messages, context) : undefined;
         const adapted = kept === undefined ? undefined : adaptKeptMessages(kept);
         const sourceMessages = adapted ? [...event.messages, ...adapted.messages] : event.messages;
+        const coverage = kept && coveredRecent(kept);
         const facts = readSessionFacts(sourceMessages);
         if (!facts.transcript.trim()) return;
         const session = await ctx.session.get({ sessionID: event.sessionID });
         const rootDir = session.location.directory || ctx.location.directory;
-        const git = await getGitEngineeringState(rootDir);
+        const git = await getSessionGitState(rootDir, facts.workDirs);
         const carriedVerified = carriedSubagentsVerified(facts.previousSummary);
         const messageTexts = event.messages.flatMap((message) =>
           message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
@@ -149,8 +152,9 @@ export default {
           backgroundProcesses: shells.running(event.sessionID),
           runningSubagents: subagentLines,
           subagentsVerified: context !== undefined,
-          recentSummarized: adapted?.complete === true,
-          cachedRecentSummarized: maxRecentTokens > 0,
+          // The cached path sees every stored message; the stateless path only what could be adapted.
+          recentCoverage: adapted?.complete ? coverage : undefined,
+          cachedRecentCoverage: coverage,
           rootDir: git.rootDir || rootDir,
         };
         const checkpoint = buildCheckpoint(facts, git, stateArgs);
@@ -168,6 +172,7 @@ export default {
         });
         const skipped = typeof plan === "string" ? ` cache-reuse-skipped=${plan}` : "";
         type GenerateResult = { text: string; tokens?: GenerationTokenStats & { output?: number }; cost?: number };
+        let prefixRestored = false;
         const attempt = async (
           mode: Mode,
           model: ModelRef,
@@ -209,6 +214,7 @@ export default {
                   summaryChars: summary.length,
                   promptChars: prompt.length,
                   ...(tokenMeta ? { tokens: tokenMeta } : {}),
+                  ...(mode === "cached" && prefixRestored ? { prefixRestored } : {}),
                   ...(typeof plan === "string" ? { cacheSkipped: plan } : {}),
                   attempts,
                 },
@@ -227,11 +233,16 @@ export default {
         };
         if (typeof plan !== "string") {
           const cachedOutcome = await attempt("cached", event.model, checkpoint.cachedPrompt, checkpoint, async () => {
-            const request = { maxTokens: plan.maxTokens, prompt: checkpoint.cachedPrompt, model: modelLabel(event.model) };
+            const request: { maxTokens: number; prompt: string; model: string; prefixRestored?: boolean } = {
+              maxTokens: plan.maxTokens,
+              prompt: checkpoint.cachedPrompt,
+              model: modelLabel(event.model),
+            };
             inFlight.set(event.sessionID, request);
             try {
               return (await ctx.session.generate({ sessionID: event.sessionID, prompt: checkpoint.cachedPrompt })) as GenerateResult;
             } finally {
+              prefixRestored = request.prefixRestored === true;
               if (inFlight.get(event.sessionID) === request) inFlight.delete(event.sessionID);
             }
           });
@@ -278,10 +289,44 @@ export default {
       });
     }
 
+    if (cacheReuse) {
+      // Runs on the finished request, after every plugin's `context` and `generate` changes.
+      const matchPrefix = (event: { sessionID: string; model: ModelRef; kind: string }, text: string): string | undefined => {
+        if (event.kind === "primary") prefixes.remember(event.sessionID, modelLabel(event.model), text);
+        const request = event.kind === "generate" ? inFlight.get(event.sessionID) : undefined;
+        if (!request) return undefined;
+        const restored = prefixes.restore(event.sessionID, modelLabel(event.model), text, request.prompt);
+        if (restored !== undefined) request.prefixRestored = true;
+        return restored;
+      };
+      await ctx.session.hook("http.request", async (event) => {
+        if (event.kind !== "primary" && !(event.kind === "generate" && inFlight.has(event.sessionID))) return;
+        try {
+          const restored = matchPrefix(event, await event.request.clone().text());
+          if (restored === undefined) return;
+          const headers = new Headers(event.request.headers);
+          headers.delete("content-length");
+          event.request = new Request(event.request, { headers, body: restored });
+        } catch (error) {
+          warn(`request prefix left as is: ${errorMessage(error)}`);
+        }
+      });
+      await ctx.session.hook("experimental.ws.send", (event) => {
+        event.frame = matchPrefix(event, event.frame) ?? event.frame;
+      });
+    }
+
     const threshold = readThresholdConfig(ctx.options);
     return subscribe(
       ctx,
-      [shells.handle, cache.handle, threshold ? createThresholdWatcher(ctx, threshold, warn, limits) : limits.handle],
+      [
+        shells.handle,
+        cache.handle,
+        (event) => {
+          if (event.type === "session.deleted") prefixes.delete(event.data.sessionID);
+        },
+        threshold ? createThresholdWatcher(ctx, threshold, warn, limits) : limits.handle,
+      ],
       warn,
     );
   },

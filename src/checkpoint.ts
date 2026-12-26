@@ -12,6 +12,7 @@ import {
   extractProtectedFacts,
   formatFileOperationsXml,
   LONG_SUMMARY_NUDGE,
+  type RecentCoverage,
   sanitizeTagContent,
   SMART_COMPACTION_INITIAL_PROMPT,
   SMART_COMPACTION_SYSTEM_PROMPT,
@@ -110,16 +111,16 @@ export interface CheckpointState {
   backgroundProcesses?: string[];
   runningSubagents?: string[];
   subagentsVerified?: boolean;
-  /** The summary also covers the turns OpenCode keeps verbatim, so the recent context may be shortened in requests. */
-  recentSummarized?: boolean;
-  cachedRecentSummarized?: boolean;
+  /** The part of the turns OpenCode keeps verbatim that the summary also covers, which requests may shorten. */
+  recentCoverage?: RecentCoverage;
+  cachedRecentCoverage?: RecentCoverage;
   rootDir?: string;
 }
 
 export function buildCheckpoint(
-  facts: SessionFacts,
+  facts: Omit<SessionFacts, "workDirs">,
   git: GitEngineeringState,
-  { backgroundProcesses = [], runningSubagents = [], subagentsVerified = true, recentSummarized = false, cachedRecentSummarized = false, rootDir }: CheckpointState = {},
+  { backgroundProcesses = [], runningSubagents = [], subagentsVerified = true, recentCoverage, cachedRecentCoverage, rootDir }: CheckpointState = {},
 ): Checkpoint {
   const previousSummary = facts.previousSummary ? semanticSummary(facts.previousSummary) : undefined;
   const longPrevious = Boolean(previousSummary && previousSummary.length > LONG_PREVIOUS_SUMMARY_CHARS);
@@ -149,13 +150,13 @@ export function buildCheckpoint(
     subagentsVerified,
     rootDir,
   });
-  const marker = recentSummarized || cachedRecentSummarized ? formatFileOperationsXml({ recentSummarized: true }) : "";
+  const marker = (coverage?: RecentCoverage) => (coverage ? formatFileOperationsXml({ recentCoverage: coverage }) : "");
   return {
     prompt: sections.join("\n\n"),
     cachedPrompt: cachedCompactionPrompt(!!previousSummary, protectedBlock, longPrevious),
     protectedFacts,
-    appendix: appendix + (recentSummarized ? marker : ""),
-    cachedAppendix: appendix + (cachedRecentSummarized ? marker : ""),
+    appendix: appendix + marker(recentCoverage),
+    cachedAppendix: appendix + marker(cachedRecentCoverage),
   };
 }
 

@@ -42,7 +42,7 @@ The plugin then appends what the model doesn't write:
 
 - **Retained identifiers** the summary dropped, under `### Retained Identifiers`.
 - **Files** the session read or changed, accumulated across compactions.
-- **Git state:** dirty files and lockfile/generated-asset changes (each capped at 60, with omission counts) and a bounded diff of uncommitted work. Untracked symlinks are never followed; a diff that is too large or unavailable is noted without losing the file inventory. A clean worktree adds nothing.
+- **Git state:** dirty files and lockfile/generated-asset changes (each capped at 60, with omission counts) and a bounded diff of uncommitted work. Untracked symlinks are never followed; a diff that is too large or unavailable is noted without losing the file inventory. A clean worktree adds nothing. When the session's own directory isn't a repository, the one it worked in most recently is used; up to two more with uncommitted files are listed by absolute path.
 - **Running background shells**, and **background subagents** that haven't reported back, with a note not to poll, relaunch, or duplicate them.
 
 If the model copies one of the appended state blocks into its own text, the copy is removed, so each block appears once and is always exact.

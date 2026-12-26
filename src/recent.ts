@@ -9,7 +9,8 @@
  */
 
 import type { SessionCompaction } from "@opencode/plugin/promise/session";
-import { CHECKPOINT_OPEN, parseCheckpoint, RECENT_CLOSE, RECENT_OPEN, storedRecent, summarizesRecent, truncateHeadAndTail } from "./session.ts";
+import { CHECKPOINT_OPEN, parseCheckpoint, RECENT_CLOSE, RECENT_OPEN, coveredChars, recentDigest, storedRecent, truncateHeadAndTail } from "./session.ts";
+import type { RecentCoverage } from "./prompt.ts";
 import type { ContextMessage } from "./subagents.ts";
 
 type Message = SessionCompaction["messages"][number];
@@ -59,6 +60,66 @@ export function keptMessages(summarized: readonly Message[], context: readonly C
     }
   }
   return undefined;
+}
+
+/** OpenCode's own limit on a tool or shell result in the recent context, in code points. */
+const STORED_RESULT_CHARS = 1_250;
+const storedResult = (text: string) => {
+  const points = Array.from(text.slice(0, STORED_RESULT_CHARS * 2 + 2));
+  return points.length <= STORED_RESULT_CHARS ? text : `${points.slice(0, STORED_RESULT_CHARS).join("")}\n[truncated]`;
+};
+const attached = (mime: string, name: string | null | undefined) => `[Attached ${mime}${name === undefined ? "" : `: ${name}`}]`;
+
+/** One stored message as OpenCode writes it into the recent context, or undefined while it can still change. */
+function storedText(message: ContextMessage): string | undefined {
+  switch (message.type) {
+    case "user":
+      return [
+        ...(message.skills ?? []).flatMap((skill) => (skill.text === undefined ? [] : [`[Skill activated: ${skill.name}]\n${skill.text}`])),
+        `[User]: ${message.text}`,
+        ...(message.files ?? []).map((file) => attached(file.mime, file.name ?? (file.source.type === "uri" ? file.source.uri : "inline attachment"))),
+      ].join("\n");
+    case "location-switched":
+      return `[User]: The working directory has been changed to ${message.location.directory}.`;
+    case "assistant": {
+      const lines: string[] = [];
+      for (const part of message.content) {
+        if (part.type === "text") lines.push(`[Assistant]: ${part.text}`);
+        if (part.type !== "tool") continue;
+        const { state } = part;
+        if (state.status !== "completed" && state.status !== "error") return undefined;
+        lines.push(`[Assistant tool call]: ${part.name}(${typeof state.input === "string" ? state.input : JSON.stringify(state.input)})`);
+        if (state.status === "error") lines.push(`[Tool error]: ${state.error.message}`);
+        else lines.push(`[Tool result]: ${storedResult(state.content.map((item) => (item.type === "text" ? item.text : attached(item.mime, item.name))).join("\n"))}`);
+      }
+      return lines.join("\n");
+    }
+    case "synthetic":
+      return `[Synthetic context]: ${message.text}`;
+    case "skill":
+      return `[Skill activated: ${message.name}]\n${message.text}`;
+    case "shell":
+      if ((message as { metadata?: { background?: boolean } }).metadata?.background === true) return "";
+      return message.status === "running" ? undefined : `[Shell]: ${message.command}\n${storedResult(message.output?.output ?? "")}`;
+    default:
+      return "";
+  }
+}
+
+/**
+ * The start of the recent context that a summary written now covers. The digest is checked against OpenCode's own
+ * text before anything relies on it, so a change in OpenCode's format only turns trimming off. Zero characters
+ * still marks the checkpoint, so the agent is told that the turns after it are newer.
+ */
+export function coveredRecent(kept: readonly ContextMessage[]): RecentCoverage {
+  const texts: string[] = [];
+  for (const message of kept) {
+    const text = storedText(message);
+    if (text === undefined) break;
+    if (text) texts.push(text);
+  }
+  const covered = texts.join("\n\n");
+  return { chars: covered.length, digest: recentDigest(covered) };
 }
 
 /** Adapt stored turns for `readSessionFacts`, tracking whether every content-bearing part is covered. */
@@ -188,8 +249,8 @@ const withFields = <T extends object>(value: T, fields: Partial<T>): T =>
   Object.assign(Object.create(Object.getPrototypeOf(value) as object | null) as T, value, fields);
 
 /**
- * Bounds the recent context of each checkpoint the plugin marked as summarizing it, in place in the request
- * messages. Returns how many checkpoints were shortened.
+ * Bounds the summarized part of each marked checkpoint's recent context, in place in the request messages. Turns
+ * that finished after the summary was written are kept whole, because nothing else records them. Returns how many checkpoints were shortened.
  */
 export function trimRecentContext(messages: Message[], maxTokens: number): number {
   if (maxTokens <= 0) return 0;
@@ -202,7 +263,6 @@ export function trimRecentContext(messages: Message[], maxTokens: number): numbe
       const recentEnd = part.text.lastIndexOf(RECENT_CLOSE);
       if (recentStart === -1 || recentEnd <= recentStart) return part;
       const parsedSummary = parseCheckpoint(part.text)?.summary;
-      if (!summarizesRecent(parsedSummary)) return part;
       const summaryTokens = Math.ceil((parsedSummary?.length ?? 0) / CHARS_PER_TOKEN);
       const effectiveMaxTokens = Math.min(
         maxTokens,
@@ -212,8 +272,13 @@ export function trimRecentContext(messages: Message[], maxTokens: number): numbe
       const body = part.text.slice(bodyStart, recentEnd);
       const maxChars = effectiveMaxTokens * CHARS_PER_TOKEN;
       if (body.length <= maxChars) return part;
-      const shortened = shortenToolSections(body);
-      const bounded = boundRecent(shortened, maxChars) ?? shortened;
+      const covered = coveredChars(parsedSummary, body);
+      if (covered === 0) return part;
+      const newer = body.slice(covered);
+      const room = Math.max(RECENT_OMITTED_NOTE.length, maxChars - newer.length);
+      const shortened = shortenToolSections(body.slice(0, covered));
+      const bounded = (boundRecent(shortened, room) ?? shortened) + newer;
+      if (bounded.length >= body.length) return part;
       trimmed++;
       return withFields(part, { text: part.text.slice(0, bodyStart) + bounded + part.text.slice(recentEnd) });
     });

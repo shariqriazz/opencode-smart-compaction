@@ -229,3 +229,39 @@ export async function getGitEngineeringState(cwd?: string, signal?: AbortSignal)
     return { available: false, files: [], patch: "", lockfilesAndGeneratedAssets: [] };
   }
 }
+
+/** Work directories looked up beside the session's own, and how many extra repositories are listed. */
+const MAX_WORK_DIRS = 12;
+const MAX_OTHER_REPOSITORIES = 2;
+
+/**
+ * The session directory's Git state, plus uncommitted files in other repositories the session worked in. When the
+ * session directory isn't a repository, the one worked in most recently (with changes, if any has them) takes its
+ * place. Files outside the session's repository get absolute paths.
+ */
+export async function getSessionGitState(sessionDir: string, workDirs: readonly string[]): Promise<GitEngineeringState> {
+  const roots = await Promise.all(
+    [...workDirs].reverse().slice(0, MAX_WORK_DIRS).map((directory) =>
+      runGit(directory, ["rev-parse", "--show-toplevel"]).then((root) => root.trim(), () => ""),
+    ),
+  );
+  const own = await getGitEngineeringState(sessionDir);
+  const others = await Promise.all(
+    [...new Set(roots)]
+      .filter((root) => root && root !== own.rootDir)
+      .slice(0, MAX_OTHER_REPOSITORIES + 1)
+      .map((root) => getGitEngineeringState(root)),
+  );
+  const dirty = others.filter((state) => state.available && state.files.length > 0);
+  const main = own.available ? own : (dirty[0] ?? others.find((state) => state.available));
+  if (!main) return own;
+  const inRoot = (state: GitEngineeringState) => (file: string) => (state === own ? file : path.join(state.rootDir!, file));
+  const listed = [main, ...dirty.filter((state) => state !== main).slice(0, MAX_OTHER_REPOSITORIES)];
+  return {
+    available: true,
+    ...(own.rootDir ? { rootDir: own.rootDir } : {}),
+    files: listed.flatMap((state) => state.files.map((file) => ({ ...file, path: inRoot(state)(file.path) }))),
+    patch: main === own || !main.patch ? main.patch : `Repository: ${main.rootDir}\n${main.patch}`,
+    lockfilesAndGeneratedAssets: listed.flatMap((state) => state.lockfilesAndGeneratedAssets.map(inRoot(state))),
+  };
+}

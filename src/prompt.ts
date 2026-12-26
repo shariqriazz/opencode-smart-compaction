@@ -129,7 +129,13 @@ export function cachedCompactionPrompt(hasPrevious: boolean, protectedBlock?: st
 }
 
 export const RECENT_SUMMARIZED_NOTE =
-  "The summary above also covers the turns in the recent context below, which may start partway through when it is long.";
+  "The summary and file state above can be older than the end of the recent context below, because work may have continued while it was written. Where they disagree, the recent context is right. Its older turns may be omitted when it is long.";
+
+/** The start of a serialized recent context that a summary covers: its length and a digest that proves it matches. */
+export interface RecentCoverage {
+  chars: number;
+  digest: string;
+}
 
 export const RUNNING_SUBAGENTS_NOTE =
   "Background subagents still running; each reports back automatically when it finishes. Do not poll, relaunch, or duplicate their work.";
@@ -234,7 +240,7 @@ export function formatFileOperationsXml(options?: {
   runningSubagents?: Iterable<string>;
   subagentsVerified?: boolean;
   lockfilesAndGeneratedAssets?: Iterable<string>;
-  recentSummarized?: boolean;
+  recentCoverage?: RecentCoverage;
   rootDir?: string;
 }): string {
   if (!options) return "";
@@ -283,8 +289,9 @@ export function formatFileOperationsXml(options?: {
   if (options.dirtyStateAvailable === false) {
     sections.push("<uncommitted-state-unavailable />");
   }
-  if (options.recentSummarized) {
-    sections.push(`<recent-context-summarized>\n${escapeXml(RECENT_SUMMARIZED_NOTE)}\n</recent-context-summarized>`);
+  if (options.recentCoverage) {
+    const { chars, digest } = options.recentCoverage;
+    sections.push(`<recent-context-summarized chars="${chars}" digest="${digest}">\n${escapeXml(RECENT_SUMMARIZED_NOTE)}\n</recent-context-summarized>`);
   }
 
   if (sections.length === 0) return "";
