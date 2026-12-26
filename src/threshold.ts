@@ -51,9 +51,13 @@ export function contextTokens(tokens: TokenUsage): number {
   return tokens.input + tokens.cache.read + tokens.cache.write + tokens.output + tokens.reasoning;
 }
 
-type Context = Pick<Plugin.Context, "model" | "session">;
+type Context = Pick<Plugin.Context, "location" | "model" | "session">;
 
-/** Returns an event handler that requests compaction when a session step reaches the threshold. */
+/**
+ * Returns an event handler that requests compaction when a session step reaches the threshold. OpenCode loads the
+ * plugin once per open directory and sends every session's events to every copy, but only the copy for the session's
+ * own directory may ask: one that loaded late doesn't know a compaction is under way and would start a second one.
+ */
 export function createThresholdWatcher(ctx: Context, config: ThresholdConfig, warn: (message: string) => void, limits = createModelLimits(ctx)) {
   const models = new Map<string, string>();
   // Sessions with a compaction requested or running, and sessions whose last compaction failed. A failed session is
@@ -72,11 +76,15 @@ export function createThresholdWatcher(ctx: Context, config: ThresholdConfig, wa
     const used = contextTokens(tokens);
     if (limit === undefined || used < limit || pending.has(sessionID) || failed.has(sessionID)
       || (generations.get(sessionID) ?? 0) !== generation || models.get(sessionID) !== model) return;
+    const { location } = await ctx.session.get({ sessionID });
+    if (location.directory !== ctx.location.directory || pending.has(sessionID) || (generations.get(sessionID) ?? 0) !== generation) return;
     pending.add(sessionID);
     try {
       await ctx.session.compact({ sessionID });
     } catch (error) {
       pending.delete(sessionID);
+      // A rejected request may emit no failure event; without this the next step would ask again.
+      if ((generations.get(sessionID) ?? 0) === generation) failed.add(sessionID);
       throw error;
     }
   };

@@ -14,8 +14,28 @@ export const RUNNING_SUBAGENTS_TAG = "running-subagents";
 
 const CARRIED_ID = /^(ses_[^\s():]+)/;
 const CARRIED_LINE = /^ses_[^\s():]+(?: \(([^()]*)\))?(?:: (.*))?$/;
-// OpenCode renders foreground and synthetic completion reports with this opening tag.
-const COMPLETION = /<subagent sessionID="(ses_[^"\s]+)" state="(?:completed|error|cancelled)"(?:\s|>)/g;
+// OpenCode 2.0/2.1 renders <subagent ...>; 2.4+ renders <background-result kind="subagent" ...>.
+const LEGACY_COMPLETION = /<subagent\b[^>]*\bsessionID="(ses_[^"\s]+)"[^>]*\bstate="(?:completed|error|cancelled)"(?:\s|>)/g;
+const BACKGROUND_RESULT_TAG = /<background-result\b([^>]*)>/g;
+
+export function extractCompletedSubagentIDs(textValue: string): string[] {
+  const ids: string[] = [];
+  for (const match of textValue.matchAll(LEGACY_COMPLETION)) ids.push(match[1]!);
+  for (const match of textValue.matchAll(BACKGROUND_RESULT_TAG)) {
+    const attrs = match[1] ?? "";
+    if (!/\bkind="subagent"/.test(attrs)) continue;
+    if (!/\bstate="(?:completed|error|cancelled)"/.test(attrs)) continue;
+    const id = attrs.match(/\bsessionID="(ses_[^"\s]+)"/)?.[1];
+    if (id) ids.push(id);
+  }
+  return ids;
+}
+
+export function isSessionFinished(info: { time?: { busy?: number; idle?: number } } | undefined): boolean {
+  const idle = info?.time?.idle;
+  const busy = info?.time?.busy;
+  return typeof idle === "number" && (typeof busy !== "number" || idle >= busy);
+}
 
 const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
 const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
@@ -58,7 +78,7 @@ export function runningSubagents(
 ): RunningSubagent[] {
   const running = new Map(carried.map((subagent) => [subagent.sessionID, subagent]));
   const forgetReports = (value: string) => {
-    for (const match of value.matchAll(COMPLETION)) running.delete(match[1]!);
+    for (const id of extractCompletedSubagentIDs(value)) running.delete(id);
   };
   // A verified checkpoint is authoritative; older reports may predate a resumed child.
   if (!carriedVerified) for (const value of checkpointTexts) forgetReports(value);
