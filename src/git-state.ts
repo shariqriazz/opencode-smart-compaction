@@ -11,6 +11,7 @@ export interface DirtyFileState {
 
 export interface GitEngineeringState {
   available: boolean;
+  rootDir?: string;
   files: DirtyFileState[];
   patch: string;
   lockfilesAndGeneratedAssets: string[];
@@ -40,8 +41,8 @@ export function isGeneratedOrLockfile(filePath: string): boolean {
 const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 5_000;
 const GIT_OUTPUT_LIMIT = 2 * 1024 * 1024;
-const DIRTY_PATCH_CHARS = 16_000;
-const UNTRACKED_FILE_CHARS = 4_000;
+const DIRTY_PATCH_CHARS = 8_000;
+const UNTRACKED_FILE_CHARS = 2_000;
 
 export function parseGitStatusPorcelainV1Z(output: string): DirtyFileState[] {
   const records = output.split("\0");
@@ -65,7 +66,7 @@ function patchChunkPath(chunk: string): string | undefined {
   return untrackedMatch?.[1];
 }
 
-function truncatePatch(text: string, files: DirtyFileState[]): string {
+function truncatePatch(text: string, files: DirtyFileState[], diffStat = ""): string {
   if (!text && files.length === 0) return "";
   const inventory = files.map((file) => `${file.status} ${file.path}`).join("\n");
   const inventoryBlock = `## Changed-file inventory\n${inventory}\n`;
@@ -75,16 +76,19 @@ function truncatePatch(text: string, files: DirtyFileState[]): string {
   }
   if (text.length + inventoryBlock.length <= DIRTY_PATCH_CHARS) return `${inventoryBlock}\n${text}`;
 
+  const statBlock = diffStat.trim() ? `## Diff stat\n${diffStat.trim()}\n\n` : "";
+  // The stat is optional: leave it out when it would push the header and its notice past the budget.
+  const headerBlock = inventoryBlock.length + statBlock.length + 121 <= DIRTY_PATCH_CHARS ? `${inventoryBlock}\n${statBlock}` : `${inventoryBlock}\n`;
   const chunks = text.split(/(?=^diff --git )/m).filter((chunk) => chunk.trim());
-  const remaining = Math.max(0, DIRTY_PATCH_CHARS - inventoryBlock.length - 80);
+  const remaining = Math.max(0, DIRTY_PATCH_CHARS - headerBlock.length - 80);
   if (chunks.length === 0 || remaining === 0) {
-    return `${inventoryBlock}\n[Patch bodies omitted: ${text.length} characters exceeded the shared budget.]`;
+    return `${headerBlock}[Patch bodies omitted: ${text.length} characters exceeded the shared budget.]`;
   }
 
   const labels = chunks.map((chunk) => `[Patch excerpt: ${patchChunkPath(chunk) ?? "combined patch section"}]`);
   const labelCharacters = labels.reduce((total, label) => total + label.length + 2, 0);
   if (labelCharacters >= remaining) {
-    return `${inventoryBlock}\n[Patch bodies omitted: ${text.length} characters exceeded the shared budget.]`;
+    return `${headerBlock}[Patch bodies omitted: ${text.length} characters exceeded the shared budget.]`;
   }
   const markerReserve = chunks.length * 80;
   const bodyBudget = Math.floor(Math.max(0, remaining - labelCharacters - markerReserve) / chunks.length);
@@ -95,7 +99,7 @@ function truncatePatch(text: string, files: DirtyFileState[]): string {
     const half = Math.floor(bodyBudget / 2);
     return `${header}${chunk.slice(0, half).trimEnd()}\n[... ${chunk.length - (half * 2)} characters omitted ...]\n${chunk.slice(-half).trimStart()}`;
   });
-  return `${inventoryBlock}\n${excerpts.join("\n\n")}`;
+  return `${headerBlock}${excerpts.join("\n\n")}`;
 }
 
 async function runGit(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
@@ -204,14 +208,60 @@ export async function getGitEngineeringState(cwd?: string, signal?: AbortSignal)
       unstaged ? `## Unstaged changes\n${unstaged}` : "",
       untracked ? `## Untracked files${untracked}` : "",
     ].filter(Boolean);
+    const combined = sections.join("\n\n");
+    let diffStat = "";
+    if (combined.length > DIRTY_PATCH_CHARS && trackedCodePaths.length > 0) {
+      const [stagedStat, unstagedStat] = await Promise.all([
+        staged ? readTrackedPatch(root, ["diff", "--cached", "--stat", "--", ...trackedCodePaths], signal) : Promise.resolve(""),
+        unstaged ? readTrackedPatch(root, ["diff", "--stat", "--", ...trackedCodePaths], signal) : Promise.resolve(""),
+      ]);
+      diffStat = [stagedStat.trim(), unstagedStat.trim()].filter(Boolean).join("\n").slice(0, 1_500);
+    }
     return {
       available: true,
+      rootDir: root,
       files,
-      patch: truncatePatch(sections.join("\n\n"), codeFiles),
+      patch: truncatePatch(combined, codeFiles, diffStat),
       lockfilesAndGeneratedAssets: lockOrGeneratedFiles,
     };
   } catch (error) {
     if (signal?.aborted) throw error;
     return { available: false, files: [], patch: "", lockfilesAndGeneratedAssets: [] };
   }
+}
+
+/** Work directories looked up beside the session's own, and how many extra repositories are listed. */
+const MAX_WORK_DIRS = 12;
+const MAX_OTHER_REPOSITORIES = 2;
+
+/**
+ * The session directory's Git state, plus uncommitted files in other repositories the session worked in. When the
+ * session directory isn't a repository, the one worked in most recently (with changes, if any has them) takes its
+ * place. Files outside the session's repository get absolute paths.
+ */
+export async function getSessionGitState(sessionDir: string, workDirs: readonly string[]): Promise<GitEngineeringState> {
+  const roots = await Promise.all(
+    [...workDirs].reverse().slice(0, MAX_WORK_DIRS).map((directory) =>
+      runGit(directory, ["rev-parse", "--show-toplevel"]).then((root) => root.trim(), () => ""),
+    ),
+  );
+  const own = await getGitEngineeringState(sessionDir);
+  const others = await Promise.all(
+    [...new Set(roots)]
+      .filter((root) => root && root !== own.rootDir)
+      .slice(0, MAX_OTHER_REPOSITORIES + 1)
+      .map((root) => getGitEngineeringState(root)),
+  );
+  const dirty = others.filter((state) => state.available && state.files.length > 0);
+  const main = own.available ? own : (dirty[0] ?? others.find((state) => state.available));
+  if (!main) return own;
+  const inRoot = (state: GitEngineeringState) => (file: string) => (state === own ? file : path.join(state.rootDir!, file));
+  const listed = [main, ...dirty.filter((state) => state !== main).slice(0, MAX_OTHER_REPOSITORIES)];
+  return {
+    available: true,
+    ...(own.rootDir ? { rootDir: own.rootDir } : {}),
+    files: listed.flatMap((state) => state.files.map((file) => ({ ...file, path: inRoot(state)(file.path) }))),
+    patch: main === own || !main.patch ? main.patch : `Repository: ${main.rootDir}\n${main.patch}`,
+    lockfilesAndGeneratedAssets: listed.flatMap((state) => state.lockfilesAndGeneratedAssets.map(inRoot(state))),
+  };
 }

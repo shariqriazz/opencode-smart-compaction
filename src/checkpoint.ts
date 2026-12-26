@@ -11,6 +11,8 @@ import {
   cachedCompactionPrompt,
   extractProtectedFacts,
   formatFileOperationsXml,
+  LONG_SUMMARY_NUDGE,
+  type RecentCoverage,
   sanitizeTagContent,
   SMART_COMPACTION_INITIAL_PROMPT,
   SMART_COMPACTION_SYSTEM_PROMPT,
@@ -61,7 +63,7 @@ const CONVERSATION_CLOSE = "</conversation>";
 
 // Everything from the first appended state block on is regenerated each time,
 // so it is not fed back to the model as part of the previous checkpoint.
-const APPENDED_STATE = ["read-files", "touched-files", "uncommitted-dirty-files", "modified-lockfiles-and-assets", "active-background-processes", "running-subagents", "uncommitted-diff", "uncommitted-state-unavailable", "recent-context-summarized"];
+const APPENDED_STATE = ["user-messages", "read-files", "touched-files", "uncommitted-dirty-files", "modified-lockfiles-and-assets", "active-background-processes", "running-subagents", "uncommitted-diff", "uncommitted-state-unavailable", "recent-context-summarized"];
 const APPENDED_START = new RegExp(`\\n\\n<(?:${APPENDED_STATE.join("|")})\\b`, "i");
 
 /** Remove only whole reserved blocks outside fenced examples; inline mentions are ordinary prose. */
@@ -102,22 +104,28 @@ export interface Checkpoint {
   cachedAppendix: string;
 }
 
+export const LONG_PREVIOUS_SUMMARY_CHARS = 12_000;
+
 /** Session state appended after the summary beside the file and worktree state. */
 export interface CheckpointState {
   backgroundProcesses?: string[];
   runningSubagents?: string[];
   subagentsVerified?: boolean;
-  /** The summary also covers the turns OpenCode keeps verbatim, so the recent context may be shortened in requests. */
-  recentSummarized?: boolean;
-  cachedRecentSummarized?: boolean;
+  /** The part of the turns OpenCode keeps verbatim that the summary also covers, which requests may shorten. */
+  recentCoverage?: RecentCoverage;
+  cachedRecentCoverage?: RecentCoverage;
+  rootDir?: string;
+  /** The formatted block of the user's own messages. */
+  userMessages?: string;
 }
 
 export function buildCheckpoint(
-  facts: SessionFacts,
+  facts: Omit<SessionFacts, "workDirs" | "recentUserTexts">,
   git: GitEngineeringState,
-  { backgroundProcesses = [], runningSubagents = [], subagentsVerified = true, recentSummarized = false, cachedRecentSummarized = false }: CheckpointState = {},
+  { backgroundProcesses = [], runningSubagents = [], subagentsVerified = true, recentCoverage, cachedRecentCoverage, rootDir, userMessages = "" }: CheckpointState = {},
 ): Checkpoint {
   const previousSummary = facts.previousSummary ? semanticSummary(facts.previousSummary) : undefined;
+  const longPrevious = Boolean(previousSummary && previousSummary.length > LONG_PREVIOUS_SUMMARY_CHARS);
   const protectedFacts = extractProtectedFacts(facts.userTexts, previousSummary);
 
   const sections = [
@@ -130,8 +138,9 @@ export function buildCheckpoint(
   const protectedBlock = protectedFacts.length > 0 ? `<protected-facts>\n${protectedFacts.map(sanitizeTagContent).join("\n")}\n</protected-facts>` : undefined;
   if (protectedBlock) sections.push(protectedBlock);
   sections.push(previousSummary ? SMART_COMPACTION_UPDATE_PROMPT : SMART_COMPACTION_INITIAL_PROMPT);
+  if (longPrevious) sections.push(LONG_SUMMARY_NUDGE);
 
-  const appendix = formatFileOperationsXml({
+  const appendix = userMessages + formatFileOperationsXml({
     readFiles: facts.readFiles,
     touchedModifiedFiles: facts.modifiedFiles,
     activeDirtyFiles: git.files.map((file) => file.path),
@@ -141,14 +150,15 @@ export function buildCheckpoint(
     activeBackgroundProcesses: backgroundProcesses,
     runningSubagents,
     subagentsVerified,
+    rootDir,
   });
-  const marker = recentSummarized || cachedRecentSummarized ? formatFileOperationsXml({ recentSummarized: true }) : "";
+  const marker = (coverage?: RecentCoverage) => (coverage ? formatFileOperationsXml({ recentCoverage: coverage }) : "");
   return {
     prompt: sections.join("\n\n"),
-    cachedPrompt: cachedCompactionPrompt(!!previousSummary, protectedBlock),
+    cachedPrompt: cachedCompactionPrompt(!!previousSummary, protectedBlock, longPrevious),
     protectedFacts,
-    appendix: appendix + (recentSummarized ? marker : ""),
-    cachedAppendix: appendix + (cachedRecentSummarized ? marker : ""),
+    appendix: appendix + marker(recentCoverage),
+    cachedAppendix: appendix + marker(cachedRecentCoverage),
   };
 }
 

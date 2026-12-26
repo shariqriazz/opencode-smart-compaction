@@ -77,6 +77,8 @@ export function createThresholdWatcher(ctx: Context, config: ThresholdConfig, wa
       await ctx.session.compact({ sessionID });
     } catch (error) {
       pending.delete(sessionID);
+      // A rejected request may emit no failure event; without this the next step would ask again.
+      if ((generations.get(sessionID) ?? 0) === generation) failed.add(sessionID);
       throw error;
     }
   };

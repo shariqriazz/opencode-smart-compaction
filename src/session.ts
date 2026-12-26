@@ -5,7 +5,9 @@
  */
 
 import type { SessionCompaction } from "@opencode/plugin/promise/session";
-import { formatFileOperationsXml } from "./prompt.ts";
+import { createHash } from "node:crypto";
+import * as path from "node:path";
+import { formatFileOperationsXml, type RecentCoverage } from "./prompt.ts";
 
 type Message = SessionCompaction["messages"][number];
 
@@ -16,8 +18,7 @@ const SUMMARY_OPEN = tag("summary");
 export const SUMMARY_CLOSE = tag("summary", true);
 export const RECENT_OPEN = `${SUMMARY_CLOSE}\n\n${tag("recent-context")}\n`;
 export const RECENT_CLOSE = `\n${tag("recent-context", true)}`;
-export const RECENT_SUMMARIZED_TAG = "recent-context-summarized";
-const RECENT_SUMMARIZED_SUFFIX = formatFileOperationsXml({ recentSummarized: true });
+const COVERAGE_ATTRIBUTES = /<recent-context-summarized chars="(\d+)" digest="([0-9a-f]{16})">[^<]*<\/recent-context-summarized>$/;
 // A user turn in OpenCode's serialized recent context runs until the next speaker label.
 const RECENT_USER_TURN =
   /^\[User\]: ([\s\S]*?)(?=^\[(?:User|Assistant|Assistant reasoning|Assistant tool call|Tool result|Tool error|Shell|Synthetic context|Skill activated: [^\]\n]*|Attached [^\]\n]*)\]|(?![\s\S]))/gm;
@@ -25,7 +26,7 @@ const RECENT_USER_TURN =
 const READ_TOOLS = new Set(["read"]);
 const WRITE_TOOLS = new Set(["edit", "write"]);
 const PATCH_FILE_LINE = /^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/gm;
-const RECENT_TOOL_CALL = /^\[Assistant tool call\]: (read|edit|write|patch)\((.*)\)$/;
+const RECENT_TOOL_CALL = /^\[Assistant tool call\]: (read|edit|write|patch|shell)\((.*)\)$/;
 
 // Transcript budgets, adapted from the Pi extension's serializer: long text keeps its beginning and end, failures
 // and the newest messages get more room, and large tool arguments are bounded.
@@ -33,7 +34,7 @@ const RECENT_MESSAGES = 14;
 const LARGE_ARGUMENT_CHARS = 1_200;
 const LARGE_ARGUMENT_KEYS = /^(?:content|text|oldText|newText|oldString|newString|patch|patchText|input|data)$/i;
 // The appended file lists carry over across compactions; keep only the most recently used paths so they stay bounded.
-const MAX_READ_FILES = 40;
+const MAX_READ_FILES = 20;
 const MAX_MODIFIED_FILES = 60;
 
 /** Moves a path to the most-recent end of an insertion-ordered set. */
@@ -49,9 +50,13 @@ function newestPaths(paths: Iterable<string>, limit: number): string[] {
 
 export interface SessionFacts {
   userTexts: string[];
+  /** User turns in the previous checkpoint's recent context. */
+  recentUserTexts: string[];
   previousSummary?: string;
   readFiles: string[];
   modifiedFiles: string[];
+  /** Directories the session ran commands or changed files in, oldest first; they can be outside its own directory. */
+  workDirs: string[];
   /** The conversation since the previous summary, including its verbatim recent context, as text. */
   transcript: string;
 }
@@ -71,9 +76,24 @@ export function storedRecent(message: { metadata?: Record<string, unknown> }): s
   return typeof value === "string" ? value : "";
 }
 
+export const recentDigest = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
+
 /** Only the exact final appendix block authorizes coverage; quoted markers elsewhere do not. */
-export function summarizesRecent(summary: string | undefined): boolean {
-  return summary?.trimEnd().endsWith(RECENT_SUMMARIZED_SUFFIX) ?? false;
+export function markedCoverage(summary: string | undefined): RecentCoverage | undefined {
+  const text = summary?.trimEnd() ?? "";
+  const match = text.match(COVERAGE_ATTRIBUTES);
+  if (!match) return undefined;
+  const coverage = { chars: Number(match[1]), digest: match[2]! };
+  return text.endsWith(formatFileOperationsXml({ recentCoverage: coverage })) ? coverage : undefined;
+}
+
+/**
+ * How many characters at the start of a recent context its summary covers. OpenCode can write the summary in the
+ * background and keep working, so later turns land in the same block; 0 when the marker is absent or doesn't match.
+ */
+export function coveredChars(summary: string | undefined, recent: string): number {
+  const coverage = markedCoverage(summary);
+  return coverage && coverage.chars <= recent.length && recentDigest(recent.slice(0, coverage.chars)) === coverage.digest ? coverage.chars : 0;
 }
 
 export interface PreviousCheckpoint {
@@ -183,7 +203,7 @@ function resultText(part: Extract<Part, { type: "tool-result" }>): string {
   return typeof result.value === "string" ? result.value : (JSON.stringify(result.value) ?? "");
 }
 
-function flatten(message: Message, isRecent: boolean): string {
+function flatten(message: Message, isRecent: boolean, compact = false): string {
   if (message.role === "system") return "";
   const speaker = message.role === "user" ? "User" : "Assistant";
   return message.content
@@ -192,6 +212,7 @@ function flatten(message: Message, isRecent: boolean): string {
         case "text":
           return part.text ? [`[${speaker}]: ${part.text}`] : [];
         case "reasoning": {
+          if (compact) return [];
           const budget = isRecent ? 800 : 400;
           return part.text.trim() ? [`[Assistant reasoning]: ${truncateHeadAndTail(part.text.trim(), budget, budget)}`] : [];
         }
@@ -202,7 +223,8 @@ function flatten(message: Message, isRecent: boolean): string {
         case "tool-result": {
           const isError = part.result.type === "error";
           const text = part.name === "shell" ? cleanTerminalOutput(resultText(part)) : resultText(part);
-          const budget = toolResultBudget(part.name, isError, isRecent);
+          const rawBudget = toolResultBudget(part.name, isError, isRecent);
+          const budget = compact ? Math.max(150, Math.floor(rawBudget / 2)) : rawBudget;
           return [`[${isError ? "Tool error" : "Tool result"}: ${part.name}]: ${truncateHeadAndTail(text, budget, budget)}`];
         }
         default:
@@ -218,7 +240,7 @@ function stringField(input: unknown, key: string): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-const unescapeXml = (text: string) =>
+export const unescapeXml = (text: string) =>
   text
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -226,9 +248,14 @@ const unescapeXml = (text: string) =>
     .replace(/&apos;/g, "'")
     .replace(/&amp;/g, "&");
 
+/** The text of a block the plugin appended to a previous checkpoint. */
+export function appendedBlock(summary: string | undefined, name: string): string | undefined {
+  return summary?.match(new RegExp(`\\n${tag(name)}\\n([\\s\\S]*?)\\n${tag(name, true)}`))?.[1];
+}
+
 /** A list the plugin appended to a previous checkpoint, so file activity and running subagents carry across compactions. */
 export function appendedList(summary: string | undefined, name: string): string[] {
-  const block = summary?.match(new RegExp(`\\n${tag(name)}\\n([\\s\\S]*?)\\n${tag(name, true)}`))?.[1];
+  const block = appendedBlock(summary, name);
   return block ? block.split("\n").map(unescapeXml).filter(Boolean) : [];
 }
 
@@ -246,8 +273,10 @@ function recentToolCalls(recent: string): Array<{ name: string; input: unknown }
   });
 }
 
-export function readSessionFacts(messages: readonly Message[]): SessionFacts {
+export function readSessionFacts(messages: readonly Message[], options?: { compact?: boolean }): SessionFacts {
+  const compact = options?.compact ?? false;
   const userTexts: string[] = [];
+  let recentTexts: string[] = [];
   const lines: string[] = [];
   const failed = new Set<string>();
   const calls: Array<{ id?: string; name: string; input: unknown }> = [];
@@ -264,32 +293,47 @@ export function readSessionFacts(messages: readonly Message[]): SessionFacts {
       if (checkpoint !== undefined) {
         previousSummary = checkpoint.summary ?? previousSummary;
         if (checkpoint.recent) {
-          userTexts.push(...recentUserTexts(checkpoint.recent));
+          recentTexts = recentUserTexts(checkpoint.recent);
+          userTexts.push(...recentTexts);
           calls.push(...recentToolCalls(checkpoint.recent));
-          if (!summarizesRecent(checkpoint.summary)) lines.push(checkpoint.recent);
+          const newer = checkpoint.recent.slice(coveredChars(checkpoint.summary, checkpoint.recent)).trim();
+          if (newer) lines.push(newer);
         }
         continue;
       }
       if (text) userTexts.push(text);
     }
-    const line = flatten(message, messages.length - index <= RECENT_MESSAGES);
+    const line = flatten(message, messages.length - index <= RECENT_MESSAGES, compact);
     if (line) lines.push(line);
   }
 
   const read = new Set(appendedList(previousSummary, "read-files"));
   const modified = new Set(appendedList(previousSummary, "touched-files"));
+  const workDirs = new Set<string>();
+  const workedIn = (directory: string | undefined) => {
+    if (directory && path.isAbsolute(directory)) touchPath(workDirs, path.normalize(directory));
+  };
+  for (const file of [...appendedList(previousSummary, "uncommitted-dirty-files"), ...modified]) {
+    if (path.isAbsolute(file)) workedIn(path.dirname(file));
+  }
+  const changed = (file: string) => {
+    touchPath(modified, file);
+    if (path.isAbsolute(file)) workedIn(path.dirname(file));
+  };
   for (const call of calls) {
+    // A failed command still shows where the work happens.
+    if (call.name === "shell") workedIn(stringField(call.input, "workdir"));
     if (call.id !== undefined && failed.has(call.id)) continue;
     if (READ_TOOLS.has(call.name)) {
       const file = stringField(call.input, "path");
       if (file) touchPath(read, file);
     } else if (WRITE_TOOLS.has(call.name)) {
       const file = stringField(call.input, "path");
-      if (file) touchPath(modified, file);
+      if (file) changed(file);
     } else if (call.name === "patch") {
       for (const match of (stringField(call.input, "patchText") ?? "").matchAll(PATCH_FILE_LINE)) {
         const file = (match[1] ?? match[2])?.trim();
-        if (file) touchPath(modified, file);
+        if (file) changed(file);
       }
     }
   }
@@ -297,9 +341,11 @@ export function readSessionFacts(messages: readonly Message[]): SessionFacts {
   const modifiedFiles = newestPaths(modified, MAX_MODIFIED_FILES);
   return {
     userTexts,
+    recentUserTexts: recentTexts,
     previousSummary,
     readFiles: newestPaths([...read].filter((file) => !modifiedFiles.includes(file)), MAX_READ_FILES),
     modifiedFiles,
+    workDirs: [...workDirs],
     transcript: lines.join("\n\n"),
   };
 }

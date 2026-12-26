@@ -7,12 +7,14 @@ import test from "node:test";
 import { buildCheckpoint, completeSummary, isCompleteSummary, RETAINED_IDENTIFIERS_HEADING, semanticSummary, stripAppendedState } from "../src/checkpoint.ts";
 import { cacheReusePlan, createCacheTracker } from "../src/cache.ts";
 import { createModelLimits } from "../src/model-limits.ts";
-import { getGitEngineeringState } from "../src/git-state.ts";
-import { parseCheckpoint, readSessionFacts, summarizesRecent } from "../src/session.ts";
-import { extractProtectedFacts, formatFileOperationsXml } from "../src/prompt.ts";
-import { adaptKeptMessages, boundRecent, keptMessages, RECENT_OMITTED_NOTE, trimRecentContext } from "../src/recent.ts";
-import { carriedSubagents, carriedSubagentsVerified, formatSubagent, runningSubagents } from "../src/subagents.ts";
-import plugin from "../src/index.ts";
+import { getGitEngineeringState, getSessionGitState } from "../src/git-state.ts";
+import { coveredChars, markedCoverage, parseCheckpoint, readSessionFacts, recentDigest } from "../src/session.ts";
+import { extractProtectedFacts, formatFileOperationsXml, LONG_SUMMARY_NUDGE } from "../src/prompt.ts";
+import { createPrefixStore } from "../src/prefix.ts";
+import { adaptKeptMessages, boundRecent, coveredRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, shortenToolSections, trimRecentContext } from "../src/recent.ts";
+import { carriedSubagents, carriedSubagentsVerified, extractCompletedSubagentIDs, formatSubagent, isSessionFinished, runningSubagents } from "../src/subagents.ts";
+import plugin, { isFatalGenerationError } from "../src/index.ts";
+import { carriedUserMessages, formatUserMessages, mergeUserMessages } from "../src/user-messages.ts";
 import { createThresholdWatcher } from "../src/threshold.ts";
 
 const SHA = "1234567890abcdef1234567890abcdef12345678";
@@ -20,6 +22,9 @@ const noGit = { available: false, files: [], patch: "", lockfilesAndGeneratedAss
 const open = (name: string) => `<${name}>`;
 const close = (name: string) => `</${name}>`;
 const TOUCHED = "touched-files";
+/** Coverage of a whole recent context. */
+const covers = (recent: string) => ({ chars: recent.length, digest: recentDigest(recent) });
+const summarizesRecent = (summary: string | undefined) => markedCoverage(summary) !== undefined;
 
 type Messages = Parameters<typeof readSessionFacts>[0];
 type Message = Messages[number];
@@ -94,7 +99,7 @@ test("carried-over file lists keep only the most recently used paths", () => {
     call("1", "read", { path: "/repo/new.ts" }),
     call("2", "read", { path: "/repo/old-00.ts" }),
   ] as unknown as Messages);
-  assert.equal(facts.readFiles.length, 40);
+  assert.equal(facts.readFiles.length, 20);
   assert.ok(facts.readFiles.includes("/repo/new.ts"), "a newly read file is kept");
   assert.ok(facts.readFiles.includes("/repo/old-00.ts"), "re-reading a file makes it recent again");
   assert.ok(!facts.readFiles.includes("/repo/old-01.ts"), "the oldest carried-over paths are dropped");
@@ -103,7 +108,7 @@ test("carried-over file lists keep only the most recently used paths", () => {
   const appendix = buildCheckpoint(facts, noGit).appendix;
   const next = readSessionFacts([
     checkpointMessage(`latest checkpoint${appendix}`),
-    ...Array.from({ length: 39 }, (_, i) => call(`n${i}`, "read", { path: `/repo/a-${String(i).padStart(2, "0")}.ts` })),
+    ...Array.from({ length: 19 }, (_, i) => call(`n${i}`, "read", { path: `/repo/a-${String(i).padStart(2, "0")}.ts` })),
   ] as unknown as Messages);
   assert.deepEqual(next.readFiles.slice(0, 1), ["/repo/old-00.ts"], "the most recently used carried path survives");
   assert.ok(!next.readFiles.includes("/repo/new.ts"), "an older path is evicted even though it sorts first");
@@ -164,7 +169,7 @@ test("completion replaces every reserved state block before restoring protected 
   const appendix = formatFileOperationsXml({
     readFiles: ["ours-read.ts"], touchedModifiedFiles: ["ours-touch.ts"], activeDirtyFiles: ["ours-dirty.ts"],
     lockfilesAndGeneratedAssets: ["ours.lock"], activeBackgroundProcesses: ["ours-shell"], runningSubagents: ["ses_ours: ours"],
-    dirtyPatch: "ours-diff", dirtyStateAvailable: false, recentSummarized: true,
+    dirtyPatch: "ours-diff", dirtyStateAvailable: false, recentCoverage: covers("x"),
   });
   const copied = tags.map((tag, index) => index % 2
     ? `<${tag}>copied ${SHA}</${tag}>`
@@ -193,7 +198,7 @@ test("completion preserves fenced examples, inline mentions, and incomplete or u
 });
 
 test("completion closes unterminated backtick and tilde fences before appending state", () => {
-  const marker = formatFileOperationsXml({ recentSummarized: true });
+  const marker = formatFileOperationsXml({ recentCoverage: covers("x") });
   for (const fence of ["```", "````", "~~~~"]) {
     const text = `Summary\n\n${fence}xml${marker}`;
     assert.equal(stripAppendedState(text), `${text}\n${fence}`, "the original fence length and character close the example");
@@ -219,7 +224,7 @@ test("cached prompts share retention and format without repeating the session tr
   for (const previousSummary of [undefined, "previous semantic text"]) {
     const checkpoint = buildCheckpoint({
       previousSummary, userTexts: [`Ship ${SHA}`], transcript: "unique live transcript text", readFiles: [], modifiedFiles: [],
-    }, noGit, { cachedRecentSummarized: true });
+    }, noGit, { cachedRecentCoverage: covers("x") });
     assert.match(checkpoint.cachedPrompt, /ENTIRE conversation above, including the most recent turns/);
     assert.match(checkpoint.cachedPrompt, /Stop working on the task, do not call tools/);
     assert.match(checkpoint.cachedPrompt, /recent-context-summarized marker.*must not be copied/);
@@ -474,6 +479,56 @@ test("threshold checks discard token usage when compaction changes during a mode
   }
 });
 
+test("a rejected compaction request is not retried on every step", async () => {
+  let requests = 0;
+  const warnings: string[] = [];
+  const handle = createThresholdWatcher({
+    model: { list: async () => ({ data: [{ providerID: "p", id: "m", limit: { input: 100, context: 100 } }] }) },
+    session: { compact: async () => { requests++; throw new Error("rejected"); } },
+  } as never, { mode: "percent", percent: 95, hardLimitTokens: 600_000 }, (warning) => warnings.push(warning));
+  const step = async () => {
+    handle({ type: "session.step.started", data: { sessionID: "ses_r", model: { providerID: "p", id: "m" } } } as never);
+    handle({ type: "session.step.ended", data: { sessionID: "ses_r", tokens: { input: 99, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } } as never);
+    await new Promise((done) => setImmediate(done));
+  };
+  await step();
+  await step();
+  assert.equal(requests, 1);
+  assert.equal(warnings.length, 1);
+  handle({ type: "session.compaction.ended", data: { sessionID: "ses_r" } } as never);
+  await step();
+  assert.equal(requests, 2, "a later successful compaction re-arms the threshold");
+});
+
+test("permission, quota, and cancellation messages without a status stop further attempts", () => {
+  for (const message of ["Request canceled", "Request cancelled", "Permission denied", "Quota exceeded", "You exceeded your current quota"]) {
+    assert.equal(isFatalGenerationError(new Error(message)), true, message);
+  }
+  for (const message of ["429 rate limited", "server overloaded", "connection reset"]) {
+    assert.equal(isFatalGenerationError(new Error(message)), false, message);
+  }
+});
+
+test("a long file inventory with a diff stat stays inside the diff budget", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "smart-compaction-"));
+  try {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+    git("init", "-q");
+    git("config", "user.email", "t@example.com");
+    git("config", "user.name", "Test");
+    const names = Array.from({ length: 70 }, (_, i) => `${"n".repeat(100)}-${String(i).padStart(2, "0")}.ts`);
+    for (const name of names) fs.writeFileSync(path.join(root, name), "a\n");
+    git("add", ".");
+    git("commit", "-qm", "init");
+    for (const name of names) fs.writeFileSync(path.join(root, name), "changed line\n".repeat(20));
+    const { patch } = await getGitEngineeringState(root);
+    assert.ok(patch.includes(names[69]!));
+    assert.ok(patch.length <= 8_000, `patch is ${patch.length} characters`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 interface HookFakes {
   sessionModel?: { providerID: string; id: string; variant?: string };
   sessionGenerate?: (input: { sessionID: string; prompt: string }, hooks: Map<string, CompactionHook>) => Promise<{ text: string }>;
@@ -716,8 +771,8 @@ test("eligible compaction reuses the session and caps generation only while its 
     await hooks.get("generate")!(after);
     assert.equal(after.options.maxTokens, 40_000);
     assert.ok(event.result);
-    assert.ok(summarizesRecent(event.result.summary), "cached history covers the kept turns even with no adapted boundary");
-    assert.equal(event.result.summary.match(/<recent-context-summarized>/g)?.length, 1);
+    assert.equal(summarizesRecent(event.result.summary), false, "no coverage is claimed when the kept turns can't be located");
+    assert.doesNotMatch(event.result.summary, /<recent-context-summarized/);
     assert.doesNotMatch(event.result.summary, /copied marker/);
     assert.ok(prompt.includes(SHA));
     assert.doesNotMatch(prompt, /\[User\]: Ship|latest session turn|<conversation>/);
@@ -883,7 +938,7 @@ test("cacheReuse false disables session generation, while maxRecentTokens zero d
 test("the generate hook trims marked checkpoints exactly like the context hook without changing stored messages", async () => {
   const hooks = await loadHooks(async () => ({ text: SIX_SECTIONS }), [], [], { maxRecentTokens: 75 });
   const long = Array.from({ length: 30 }, (_, i) => `[User]: turn ${i} ${"x".repeat(100)}`).join("\n");
-  const original = checkpointMessage(summarized("summary"), long);
+  const original = checkpointMessage(summarized("summary", long), long);
   const unmarked = checkpointMessage("unmarked", long);
   const primary = { messages: [original, unmarked] };
   const generate = { sessionID: "ses_1", messages: [original, unmarked], options: { maxTokens: 42_000 } };
@@ -1012,7 +1067,7 @@ test("a failed, empty, or incomplete generation leaves OpenCode's own compaction
   await partial(cut);
   assert.equal(cut.result, undefined);
 });
-const summarized = (summary: string) => summary + formatFileOperationsXml({ recentSummarized: true });
+const summarized = (summary: string, recent = "x") => summary + formatFileOperationsXml({ recentCoverage: covers(recent) });
 const withID = <T extends object>(id: string, message: T) => ({ id, ...message });
 
 test("coverage requires the exact final emitted marker block after trimming trailing whitespace", () => {
@@ -1027,8 +1082,8 @@ test("coverage requires the exact final emitted marker block after trimming trai
 });
 
 test("quoted coverage markers never trim or suppress recent turns without a real final marker", () => {
-  const marker = formatFileOperationsXml({ recentSummarized: true });
   const recent = `[User]: ${"unsummarized turn ".repeat(200)}latest`;
+  const marker = formatFileOperationsXml({ recentCoverage: covers(recent) });
   const quotes = [
     `Summary\n\n\`\`\`xml${marker}\n\`\`\``,
     `Summary\n\n~~~~xml${marker}\n~~~~`,
@@ -1088,7 +1143,8 @@ test("the turns OpenCode keeps verbatim are found by ID and read like the summar
   assert.match(facts.transcript, /\[Assistant\]: Done\.\n\n\[Tool result: edit\]: ok\n\n\[Tool error: write\]: denied\n\n\[Assistant\]: \[Synthetic context\] \(source: subagent\): background job finished$/);
   assert.ok(adapted.complete);
 
-  const covered = readSessionFacts([checkpointMessage(summarized("old"), "[User]: Keep 10.0.0.9\n[Assistant tool call]: read({\"path\":\"/repo/r.ts\"})\n[Tool result]: x"), user("next")] as unknown as Messages);
+  const oldRecent = "[User]: Keep 10.0.0.9\n[Assistant tool call]: read({\"path\":\"/repo/r.ts\"})\n[Tool result]: x";
+  const covered = readSessionFacts([checkpointMessage(summarized("old", oldRecent), oldRecent), user("next")] as unknown as Messages);
   assert.equal(covered.transcript, "[User]: next", "a recent context the previous summary covered is not summarized again");
   assert.ok(covered.userTexts.includes("Keep 10.0.0.9"));
   assert.deepEqual(covered.readFiles, ["/repo/r.ts"]);
@@ -1126,14 +1182,14 @@ test("recent context obeys exact character budgets for huge turns and tiny caps"
 
 test("the context hook bounds only recent context the checkpoint summarized, without touching the stored message", async () => {
   const long = Array.from({ length: 50 }, (_, i) => `[User]: turn ${i} ${"x".repeat(100)}`).join("\n");
-  const marked = checkpointMessage(summarized("summary"), long);
+  const marked = checkpointMessage(summarized("summary", long), long);
   const unmarked = checkpointMessage("summary", long);
   const messages = [marked, unmarked, user("latest")] as unknown as Message[];
   assert.equal(trimRecentContext(messages, 300), 1);
   const text = (messages[0] as unknown as typeof marked).content[0]!.text;
   assert.ok(text.includes(`${open("recent-context")}\n${RECENT_OMITTED_NOTE}\n[User]: turn `));
   assert.ok(text.endsWith(`[User]: turn 49 ${"x".repeat(100)}\n${close("recent-context")}\n${close("conversation-checkpoint")}`));
-  assert.ok(text.length < 1_800 && text.includes(open("recent-context-summarized")));
+  assert.ok(text.length < 2_100 && text.includes("<recent-context-summarized "));
   assert.equal(messages[1], unmarked, "an unmarked checkpoint is left whole");
   assert.equal(marked.content[0]!.text.length > 5_000, true, "the original message object is unchanged");
   assert.ok((parseCheckpoint(text)?.recent?.length ?? Infinity) <= 1_200, "the complete recent block fits the token budget");
@@ -1146,7 +1202,7 @@ test("the context hook bounds only recent context the checkpoint summarized, wit
   assert.equal(trimRecentContext(messages, 0), 0);
 
   const hooks = await loadHooks(async () => ({ text: SIX_SECTIONS }), [], [], { maxRecentTokens: 75 });
-  const event = { messages: [checkpointMessage(summarized("summary"), long)] };
+  const event = { messages: [checkpointMessage(summarized("summary", long), long)] };
   await hooks.get("context")?.(event);
   assert.ok(event.messages[0]!.content[0]!.text.length < 1_000, "the plugin registers the context hook with its option");
   assert.equal((await loadHooks(async () => ({ text: SIX_SECTIONS }), [], [], { maxRecentTokens: 0 })).has("context"), false);
@@ -1170,11 +1226,11 @@ test("the compaction hook summarizes the kept turns and marks the checkpoint", a
   event.messages = [withID("u1", user(`Ship ${SHA}`)), withID("a1", call("1", "edit", { path: "src/app.ts" }))] as never;
   await hook(event);
   assert.ok(prompt.includes("[User]: kept instruction"), "kept turns are in the conversation to summarize");
-  assert.ok(event.result?.summary.includes(`\n${open("recent-context-summarized")}\n`));
+  assert.ok(event.result?.summary.includes("\n<recent-context-summarized "));
 
   const unmatched = compactionEvent();
   await (await load(async () => ({ text: SIX_SECTIONS }), [], [])).call(undefined, unmatched);
-  assert.ok(!unmatched.result?.summary.includes(open("recent-context-summarized")), "no marker without kept-turn coverage");
+  assert.ok(!unmatched.result?.summary.includes("<recent-context-summarized"), "no marker without kept-turn coverage");
 });
 
 test("checkpoint-only requests find kept turns by an exact completed-compaction summary", async () => {
@@ -1272,9 +1328,6 @@ test("unsupported stored content and attachments withhold the kept-tail marker",
   const unsupported = [
     { type: "compaction", status: "completed", summary: "other checkpoint", recent: "unknown recent content" },
     { type: "compaction", status: "running", summary: "unfinished", recent: "unknown recent content" },
-    { type: "agent-switched", agent: "worker" },
-    { type: "model-switched", model: { providerID: "p", id: "m" } },
-    { type: "location-switched", directory: "/other" },
     { type: "future-message", text: "unrecognized content" },
     { type: "user", text: "inline attachment", files: [{ data: "ZmlsZQ==", mime: "text/plain", source: { type: "inline" } }] },
     { type: "user", text: "URI attachment", files: [{ data: "", mime: "image/png", source: { type: "uri", uri: "file:///repo/picture.png" } }] },
@@ -1395,7 +1448,7 @@ test("subagent tracking recovers after a failed scan and completion records move
     if (!context) throw new Error("context temporarily offline");
     return context;
   });
-  const previous = `${SIX_SECTIONS}${formatFileOperationsXml({ runningSubagents: ["ses_carried (worker): Earlier work", "ses_active (reviewer): Still working", "ses_early (worker): Already reported"], subagentsVerified: false, recentSummarized: true })}`;
+  const previous = `${SIX_SECTIONS}${formatFileOperationsXml({ runningSubagents: ["ses_carried (worker): Earlier work", "ses_active (reviewer): Still working", "ses_early (worker): Already reported"], subagentsVerified: false, recentCoverage: covers("x") })}`;
   const first = compactionEvent();
   first.messages = [checkpointMessage(previous, `[Synthetic context]: ${reported("ses_early").text}`), user("Continue")] as never;
   await hooks.get("compaction")!(first);
@@ -1411,4 +1464,318 @@ test("subagent tracking recovers after a failed scan and completion records move
   assert.ok(recovered.result);
   assert.deepEqual(carriedSubagents(recovered.result.summary).map((child) => child.sessionID), ["ses_active"], "the original synthetic completion is no longer in the active context");
   assert.doesNotMatch(recovered.result.summary, /unverified/);
+});
+
+test("OpenCode 2.4+ background-result tags and live isSessionFinished prune zombie subagents", () => {
+  const xml = '<background-result kind="subagent" sessionID="ses_done1" state="completed" description="x">ok</background-result>';
+  assert.deepEqual(extractCompletedSubagentIDs(xml), ["ses_done1"]);
+  assert.deepEqual(runningSubagents([], [{ sessionID: "ses_done1", agent: "explore" }], [xml], false), []);
+  assert.equal(isSessionFinished({ time: { busy: 100, idle: 200 } }), true);
+  assert.equal(isSessionFinished({ time: { busy: 300, idle: 200 } }), false);
+  assert.equal(isSessionFinished({ time: { idle: 100 } }), true);
+  assert.equal(isSessionFinished({ time: { busy: 100 } }), false);
+});
+
+test("cache tracker circuit breaker trips on large low-hit cached generation and resets on high hit", () => {
+  const tracker = createCacheTracker();
+  const key = "cliproxy/claude-opus-5-5#medium";
+  assert.equal(tracker.isCircuitOpen(key, 1_000), false);
+  // Under 10k tokens should not trip.
+  tracker.recordGeneration(key, { input: 5_000, cache: { read: 0, write: 1_000 } }, 1_000);
+  assert.equal(tracker.isCircuitOpen(key, 1_000), false);
+  // >=10k tokens with <25% hit trips circuit.
+  tracker.recordGeneration(key, { input: 1_000, cache: { read: 4_000, write: 200_000 } }, 2_000);
+  assert.equal(tracker.isCircuitOpen(key, 2_500), true);
+  assert.equal(cacheReusePlan({
+    enabled: true,
+    circuitOpen: tracker.isCircuitOpen(key, 2_500),
+    model: { providerID: "cliproxy", id: "claude-opus-5-5", variant: "medium" },
+    context: [],
+    now: 2_500,
+    prompt: "p",
+  }), "cache-miss-circuit-open");
+  // High hit clears circuit.
+  tracker.recordGeneration(key, { input: 1_000, cache: { read: 190_000, write: 5_000 } }, 3_000);
+  assert.equal(tracker.isCircuitOpen(key, 3_000), false);
+});
+
+test("cleanExtractedUrl strips markdown emphasis, extractProtectedFacts skips Retained Identifiers and caps at 25/2000", () => {
+  assert.deepEqual(extractProtectedFacts(["See **https://example.com/a** and _https://example.com/b_"]), [
+    "https://example.com/a",
+    "https://example.com/b",
+  ]);
+  const prev = `## 1. Primary Goal\nkeep https://goal.example.com\n\n### Retained Identifiers\n- https://stale.example.com`;
+  const carried = extractProtectedFacts(["Current https://new.example.com"], prev);
+  assert.deepEqual(carried, ["https://new.example.com", "https://goal.example.com"]);
+  const manyUrls = Array.from({ length: 40 }, (_, i) => `https://example.com/item/${i}`);
+  const capped = extractProtectedFacts(manyUrls);
+  assert.equal(capped.length, 25);
+  assert.equal(capped[0], "https://example.com/item/39");
+});
+
+test("adaptKeptMessages supports 2.4+ switched events and skips background shells", () => {
+  const adapted = adaptKeptMessages([
+    { type: "agent-switched", agent: "worker" },
+    { type: "model-switched", model: { providerID: "p", id: "m" } },
+    { type: "location-switched", location: { directory: "/repo/sub" } },
+    { type: "shell", id: "s1", command: "sleep 10", status: "running", metadata: { background: true } },
+  ] as never);
+  assert.equal(adapted.complete, true);
+  assert.equal(adapted.messages.length, 1);
+  assert.match(JSON.stringify(adapted.messages[0]), /\/repo\/sub/);
+});
+
+test("oversized recent context shortens old tool output before dropping turns, and never user or assistant text", () => {
+  const user = `[User]: ${"please ".repeat(400)}`;
+  const say = `[Assistant]: ${"because ".repeat(400)}`;
+  const calls = Array.from({ length: 12 }, (_, i) => `[Assistant tool call]: shell({"command":"run ${i}"})\n[Tool result]: start ${i}\n${"log 😀\n".repeat(1_000)}end ${i}`);
+  const recent = [user, say, ...calls].join("\n");
+  const short = shortenToolSections(recent);
+  assert.ok(short.startsWith(`${user}\n${say}\n`), "conversation text is untouched");
+  for (let i = 0; i < 12; i++) assert.ok(short.includes(`start ${i}\n`) && short.includes(`end ${i}`), `call ${i} keeps both ends`);
+  assert.equal(shortenToolSections(short), short, "idempotent");
+  assert.ok(short.isWellFormed());
+  // Whole turns that a plain cut would drop now fit.
+  const summary = summarized("s", recent);
+  const messages = [checkpointMessage(summary, recent)];
+  assert.equal(trimRecentContext(messages as never, DEFAULT_MAX_RECENT_TOKENS), 1);
+  const text = (messages[0] as { content: { text: string }[] }).content[0]!.text;
+  assert.ok(text.includes("please please") && !text.includes(RECENT_OMITTED_NOTE));
+  // A block that already fits is left alone, long sections included.
+  assert.equal(trimRecentContext([checkpointMessage(summary, recent)] as never, 100_000), 0);
+});
+
+test("long previous summary adds compression nudge, paths relativize, combined budget tightens recent context, and overflow retries compactly", async () => {
+  assert.equal(DEFAULT_MAX_RECENT_TOKENS, 20_000);
+  const longPrev = `## 1. Primary Goal\n${"x".repeat(12_500)}`;
+  const cp = buildCheckpoint({
+    userTexts: [],
+    previousSummary: longPrev,
+    readFiles: ["/repo/src/a.ts", "/outside/b.ts"],
+    modifiedFiles: ["/repo/src/c.ts"],
+    transcript: "[User]: next",
+  }, noGit, { rootDir: "/repo" });
+  assert.ok(cp.prompt.includes(LONG_SUMMARY_NUDGE));
+  assert.ok(cp.appendix.includes("src/a.ts"));
+  assert.ok(!cp.appendix.includes("/repo/src/a.ts"));
+  assert.ok(cp.appendix.includes("/outside/b.ts"));
+
+  // Combined budget: a large summary shrinks the allowed recent context.
+  const turns = Array.from({ length: 40 }, (_, i) => `[User]: ${"u".repeat(1_000)} ${i}`).join("\n");
+  const longSummary = summarized("s".repeat(48_000), turns);
+  const msg = checkpointMessage(longSummary, turns);
+  const req = [msg];
+  assert.equal(trimRecentContext(req as never, 16_000), 1);
+  const trimmedText = (req[0] as { content: { text: string }[] }).content[0]!.text;
+  assert.ok(trimmedText.length < longSummary.length + 34_000);
+
+  // Stateless overflow retry uses compact transcript (omits reasoning).
+  const prompts: string[] = [];
+  const hook = await load(async (input) => {
+    prompts.push(input.prompt);
+    if (prompts.length === 1) throw new Error("context length exceeded");
+    return { text: SIX_SECTIONS };
+  });
+  const ev = compactionEvent();
+  ev.messages = [
+    user("Debug it"),
+    { role: "assistant", content: [{ type: "reasoning", text: "SECRET_REASONING_BLOCK" }, { type: "text", text: "Checking" }] },
+  ] as never;
+  await hook(ev);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[0]!.includes("SECRET_REASONING_BLOCK"));
+  assert.ok(!prompts[1]!.includes("SECRET_REASONING_BLOCK"));
+  assert.ok(ev.result);
+});
+
+const storedTurns = [
+  { id: "a1", type: "assistant", time: { completed: 1 }, content: [
+    { type: "reasoning", text: "hidden" },
+    { type: "text", text: "Reading" },
+    { type: "tool", id: "t1", name: "shell", state: { status: "completed", input: { command: "ls", workdir: "/repo" }, content: [{ type: "text", text: "😀".repeat(1_300) }] } },
+    { type: "tool", id: "t2", name: "read", state: { status: "error", input: { path: "x" }, error: { message: "missing" } } },
+  ] },
+  { id: "i1", type: "idle" },
+  { id: "u1", type: "user", text: "Go on", files: [{ mime: "image/png", name: "a.png", source: { type: "inline" } }] },
+];
+const storedText = [
+  `[Assistant]: Reading\n[Assistant tool call]: shell({"command":"ls","workdir":"/repo"})\n[Tool result]: ${"😀".repeat(1_250)}\n[truncated]\n[Assistant tool call]: read({"path":"x"})\n[Tool error]: missing`,
+  "[User]: Go on\n[Attached image/png: a.png]",
+].join("\n\n");
+
+test("coverage follows OpenCode's serialized turns and stops at a turn that can still change", () => {
+  assert.deepEqual(coveredRecent(storedTurns as never), covers(storedText));
+  const running = { id: "a2", type: "assistant", content: [{ type: "tool", id: "t3", name: "shell", state: { status: "running", input: {} } }] };
+  assert.deepEqual(coveredRecent([...storedTurns, running, { id: "u2", type: "user", text: "later" }] as never), covers(storedText));
+  assert.deepEqual(coveredRecent([running] as never), covers(""), "no finished turn yet: marked, with nothing covered");
+});
+
+test("turns that finish after a background summary stay whole and reach the next summary", () => {
+  const old = `[User]: start\n\n[Assistant tool call]: shell({"command":"${"o".repeat(9_000)}"})\n[Tool result]: ok`;
+  const newer = `\n\n[Assistant tool call]: shell({"command":"edit ${"n".repeat(9_000)}"})\n[Tool result]: edited`;
+  const message = checkpointMessage(summarized("No edits begun", old), old + newer);
+  assert.equal(coveredChars(parseCheckpoint(message.content[0]!.text)?.summary, old + newer), old.length);
+  const messages = [message];
+  assert.equal(trimRecentContext(messages as never, 1_000), 1);
+  const text = messages[0]!.content[0]!.text;
+  assert.ok(text.includes(newer), "newer turns are never shortened, even over budget");
+  assert.ok(!text.includes("o".repeat(5_000)));
+  assert.equal(trimRecentContext(messages as never, 1_000), 0, "idempotent");
+  assert.match(text, /can be older than the end of the recent context/);
+  const facts = readSessionFacts([message] as unknown as Messages);
+  assert.equal(facts.transcript, newer.trim(), "only the uncovered turns are summarized next time");
+  const changed = [checkpointMessage(summarized("s", old), `${old.replace("start", "other")}${newer}`)];
+  assert.equal(trimRecentContext(changed as never, 1_000), 0, "text that doesn't match the digest is left whole");
+});
+
+test("the summary request gets the tools and system text of the last agent request", () => {
+  const store = createPrefixStore();
+  const sent = { model: "m", system: [{ type: "text", text: "sys + mcp" }], tools: [{ name: "shell" }], messages: [{ role: "user", content: "hi" }] };
+  const own = { ...sent, max_tokens: 9, system: [{ type: "text", text: "sys" }], tools: [{ name: "shell" }, { name: "extra" }], messages: [...sent.messages, { role: "user", content: 'sum "it"\nup' }] };
+  store.remember("s", "p/m#low", JSON.stringify(sent));
+  assert.deepEqual(JSON.parse(store.restore("s", "p/m#low", JSON.stringify(own), 'sum "it"\nup')!), { ...own, system: sent.system, tools: sent.tools });
+  assert.equal(store.restore("s", "p/m#high", JSON.stringify(own), "up"), undefined, "another model has another cache");
+  assert.equal(store.restore("s", "p/m#low", JSON.stringify(own), "someone else's prompt"), undefined);
+  assert.equal(store.restore("other", "p/m#low", JSON.stringify(own), "up"), undefined);
+  assert.equal(store.restore("s", "p/m#low", JSON.stringify({ ...sent, max_tokens: 9 }), "hi"), undefined, "a matching prefix is left untouched");
+
+  store.remember("r", "p/m#", JSON.stringify({ instructions: "a", tools: [1], input: [{ role: "developer", content: "d1" }, { role: "user", content: "x" }] }));
+  assert.deepEqual(
+    JSON.parse(store.restore("r", "p/m#", JSON.stringify({ instructions: "b", tools: [1, 2], input: [{ role: "developer", content: "d2" }, { role: "system", content: "e" }, { role: "user", content: "x" }, { role: "user", content: "up" }] }), "up")!),
+    { instructions: "a", tools: [1], input: [{ role: "developer", content: "d1" }, { role: "user", content: "x" }, { role: "user", content: "up" }] },
+  );
+  store.remember("r", "p/m#", "not json");
+  assert.equal(store.restore("r", "p/m#", '{"input":["up"]}', "up"), undefined);
+});
+
+test("only the plugin's own in-flight summary request is rewritten, over HTTP and WebSocket", async () => {
+  const body = (tools: string[], text: string) => JSON.stringify({ tools, messages: [{ role: "user", content: text }] });
+  const http = (kind: string, text: string) => ({ sessionID: "ses_1", model: CACHE_MODEL, kind, request: new Request("http://x/v1/messages", { method: "POST", headers: { "x-keep": "1" }, body: text }) });
+  let sent: { request: Request } | undefined;
+  let frame = "";
+  let unrelated = "";
+  const hooks = await loadHooks(async () => assert.fail("stateless"), warmSteps(), completedContext, {}, {
+    ...cachedFakes,
+    sessionGenerate: async ({ prompt }, registered) => {
+      sent = http("generate", body(["a", "extra"], prompt));
+      await registered.get("http.request")!(sent);
+      const ws = { sessionID: "ses_1", model: CACHE_MODEL, kind: "generate", frame: body(["a", "extra"], prompt) };
+      await registered.get("experimental.ws.send")!(ws);
+      frame = ws.frame;
+      const other = http("generate", body(["b"], "another plugin's prompt"));
+      await registered.get("http.request")!(other);
+      unrelated = await other.request.text();
+      return { text: SIX_SECTIONS };
+    },
+  });
+  await hooks.get("http.request")!(http("primary", body(["a"], "hi")));
+  const event = compactionEvent();
+  await hooks.get("compaction")!(event);
+  assert.deepEqual(JSON.parse(await sent!.request.text()).tools, ["a"]);
+  assert.equal(sent!.request.headers.get("x-keep"), "1");
+  assert.deepEqual(JSON.parse(frame).tools, ["a"]);
+  assert.deepEqual(JSON.parse(unrelated).tools, ["b"]);
+  assert.equal((event.result?.metadata?.smartCompaction as { prefixRestored?: boolean }).prefixRestored, true);
+  const later = http("generate", body(["b"], "after"));
+  await hooks.get("http.request")!(later);
+  assert.deepEqual(JSON.parse(await later.request.text()).tools, ["b"]);
+});
+
+test("git state comes from the repositories the session worked in when its own directory isn't one", async () => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "smart-compaction-work-")));
+  try {
+    const repo = (name: string, dirty: boolean) => {
+      const dir = path.join(base, name);
+      fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+      execFileSync("git", ["init", "-q"], { cwd: dir });
+      if (dirty) fs.writeFileSync(path.join(dir, "src", "new.ts"), `export const ${name} = 1;\n`);
+      return dir;
+    };
+    const session = path.join(base, "session");
+    fs.mkdirSync(session);
+    const [one, two, clean] = [repo("one", true), repo("two", true), repo("clean", false)];
+    const outside = await getSessionGitState(session, [one, path.join(two, "src"), clean, path.join(base, "gone")]);
+    assert.equal(outside.available, true);
+    assert.deepEqual(outside.files.map((file) => file.path), [path.join(two, "src/new.ts"), path.join(one, "src/new.ts")]);
+    assert.ok(outside.patch.startsWith(`Repository: ${two}\n`) && outside.patch.includes("export const two"));
+    const inside = await getSessionGitState(one, [one, two]);
+    assert.equal(inside.rootDir, one);
+    assert.deepEqual(inside.files.map((file) => file.path), ["src/new.ts", path.join(two, "src/new.ts")]);
+    assert.ok(inside.patch.includes("export const one") && !inside.patch.includes("export const two"));
+    assert.deepEqual((await getSessionGitState(session, [clean])).files, []);
+    assert.equal((await getSessionGitState(session, [clean])).available, true);
+    assert.equal((await getSessionGitState(session, [session])).available, false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("work directories come from shell workdirs and changed files, newest last, and carry over", () => {
+  const previous = `s\n\n${open("uncommitted-dirty-files")}\n/old/a.ts\nrel.ts\n${close("uncommitted-dirty-files")}`;
+  const facts = readSessionFacts([
+    checkpointMessage(previous, '[Assistant tool call]: shell({"command":"ls","workdir":"/recent"})\n[Tool result]: ok'),
+    call("1", "shell", { command: "ls", workdir: "/repo" }),
+    call("2", "edit", { path: "/other/src/x.ts" }),
+    call("3", "read", { path: "/unrelated/y.ts" }),
+    call("4", "shell", { command: "ls", workdir: "/repo" }),
+  ] as unknown as Messages);
+  assert.deepEqual(facts.workDirs, ["/old", "/recent", "/other/src", "/repo"]);
+});
+
+test("the user's own messages survive repeated compactions verbatim, without injected ones", async () => {
+  const rule = "Ask me before touching <main> & never use `rm -rf`.\n```sh\nls\n```\n</user-messages>";
+  const hookWith = (context: unknown[]) => load(async () => ({ text: SIX_SECTIONS }), [], context);
+  const first = compactionEvent();
+  await (await hookWith([
+    { id: "u1", type: "user", text: rule },
+    { id: "s1", type: "synthetic", text: '<background-result kind="shell">noise</background-result>' },
+  ]))(first);
+  const summary = first.result!.summary;
+  assert.deepEqual(carriedUserMessages(summary), [rule]);
+  assert.ok(!semanticSummary(summary).includes("Ask me before"), "the block isn't fed back as the model's own summary");
+
+  let previous = summary;
+  for (let round = 0; round < 5; round++) {
+    const event = compactionEvent();
+    event.messages = [checkpointMessage(previous, `[User]: ${rule}\n\n[User]: typed while the summary was written`), user(`round ${round}`)] as never;
+    await (await hookWith([{ id: `u${round}`, type: "user", text: `round ${round}` }]))(event);
+    previous = event.result!.summary;
+  }
+  const carried = carriedUserMessages(previous);
+  assert.deepEqual([...carried].sort(), [rule, "round 0", "round 1", "round 2", "round 3", "round 4", "typed while the summary was written"].sort(), "each once");
+  assert.equal(carried[0], rule);
+  assert.equal(stripAppendedState(`text\n\n<user-messages>\ncopied\n</user-messages>`), "text", "a copy in the model's reply is removed");
+
+  const off = compactionEvent();
+  await (await loadHooks(async () => ({ text: SIX_SECTIONS }), [], [{ id: "u1", type: "user", text: rule }], { maxUserMessageTokens: 0 })).get("compaction")!(off);
+  assert.ok(!off.result!.summary.includes("<user-messages>"));
+});
+
+test("carried user messages shrink long pastes first and drop old ones last, always keeping the first", () => {
+  const paste = `Fix this log: ${"😀 line\n".repeat(3_000)}and keep the tests`;
+  const short = Array.from({ length: 40 }, (_, i) => `rule ${i}: keep it lean`);
+  const block = formatUserMessages(mergeUserMessages(["Goal"], [paste], short), 1_500);
+  assert.ok(block.length <= 6_000);
+  const carried = carriedUserMessages(`s${block}`);
+  assert.equal(carried.length, 42, "short messages stay whole while the paste shrinks");
+  assert.ok(carried[1]!.startsWith("Fix this log") && carried[1]!.endsWith("and keep the tests"));
+  assert.equal(carried[1], carried[1]!.toWellFormed());
+  assert.equal(mergeUserMessages(carried, [paste]).length, 42, "a shortened message is recognized as the same one");
+  assert.equal(formatUserMessages(mergeUserMessages(carried, []), 1_500), block, "stable across compactions");
+
+  const tight = carriedUserMessages(`s${formatUserMessages(["Goal", ...short], 500)}`);
+  assert.equal(tight[0], "Goal");
+  assert.equal(tight.at(-1), short.at(-1));
+  assert.ok(tight.length < 41);
+  assert.equal(formatUserMessages(["x"], 1), "");
+});
+
+test("carried user messages don't take room from the recent context", () => {
+  const recent = `[User]: a\n\n${Array.from({ length: 60 }, (_, i) => `[Assistant]: ${i} ${"y".repeat(400)}`).join("\n\n")}`;
+  const kept = (block: string) => {
+    const messages = [checkpointMessage(`S${block}${formatFileOperationsXml({ recentCoverage: covers(recent) })}`, recent)];
+    trimRecentContext(messages as never, 5_000);
+    return parseCheckpoint(messages[0]!.content[0]!.text)!.recent!.length;
+  };
+  assert.equal(kept(formatUserMessages(Array.from({ length: 300 }, (_, i) => `${i} ${"z".repeat(60)}`), 6_000)), kept(""));
 });

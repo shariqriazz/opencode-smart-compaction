@@ -12,12 +12,52 @@ export interface CachedStep {
   tokens: TokenUsage;
 }
 
+export const CIRCUIT_TTL_MS = 6 * 60 * 60 * 1_000;
+export const MIN_CIRCUIT_TOKENS = 10_000;
+export const MIN_CACHE_HIT_RATIO = 0.25;
+
+export interface GenerationTokenStats {
+  input?: number;
+  cache?: {
+    read?: number;
+    write?: number;
+  };
+}
+
+export function cacheHitRatio(tokens: GenerationTokenStats | undefined): { totalInput: number; ratio?: number } {
+  const input = tokens?.input ?? 0;
+  const read = tokens?.cache?.read ?? 0;
+  const write = tokens?.cache?.write ?? 0;
+  const totalInput = input + read + write;
+  return { totalInput, ratio: totalInput > 0 ? read / totalInput : undefined };
+}
+
 /** The most recent ended step, not an older warm step hidden by a newer cold one. */
 export function createCacheTracker() {
   const started = new Map<string, { model: string; startedAt: number }>();
   const steps = new Map<string, CachedStep>();
+  const circuitOpenUntil = new Map<string, number>();
   return {
     get: (sessionID: string) => steps.get(sessionID),
+    isCircuitOpen: (model: string, now = Date.now()) => {
+      const until = circuitOpenUntil.get(model);
+      if (until === undefined) return false;
+      if (now >= until) {
+        circuitOpenUntil.delete(model);
+        return false;
+      }
+      return true;
+    },
+    recordGeneration: (model: string, tokens: GenerationTokenStats | undefined, now = Date.now()): number | undefined => {
+      const { totalInput, ratio } = cacheHitRatio(tokens);
+      if (ratio === undefined) return undefined;
+      if (totalInput >= MIN_CIRCUIT_TOKENS && ratio < MIN_CACHE_HIT_RATIO) {
+        circuitOpenUntil.set(model, now + CIRCUIT_TTL_MS);
+      } else if (ratio >= MIN_CACHE_HIT_RATIO) {
+        circuitOpenUntil.delete(model);
+      }
+      return ratio;
+    },
     handle(event: ServerEvent) {
       switch (event.type) {
         case "session.step.started":
@@ -44,6 +84,7 @@ export function createCacheTracker() {
 /** Pure guard: a full-history request is worthwhile only with a warm, matching prefix and output room. */
 export function cacheReusePlan(input: {
   enabled: boolean;
+  circuitOpen?: boolean;
   model: ModelRef;
   context: readonly ContextMessage[] | undefined;
   step?: CachedStep;
@@ -51,8 +92,9 @@ export function cacheReusePlan(input: {
   prompt: string;
   now: number;
 }): { maxTokens: number } | string {
-  const { enabled, model, context, step, limits, prompt, now } = input;
+  const { enabled, circuitOpen, model, context, step, limits, prompt, now } = input;
   if (!enabled) return "disabled";
+  if (circuitOpen) return "cache-miss-circuit-open";
   if (!context) return "context-unavailable";
   if (context.some((message) => message.type === "assistant" && message.time?.completed === undefined)) return "incomplete-assistant";
   if (!step) return "no-recent-step";
