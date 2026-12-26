@@ -63,7 +63,7 @@ const CONVERSATION_CLOSE = "</conversation>";
 
 // Everything from the first appended state block on is regenerated each time,
 // so it is not fed back to the model as part of the previous checkpoint.
-const APPENDED_STATE = ["read-files", "touched-files", "uncommitted-dirty-files", "modified-lockfiles-and-assets", "active-background-processes", "running-subagents", "uncommitted-diff", "uncommitted-state-unavailable", "recent-context-summarized"];
+const APPENDED_STATE = ["user-messages", "read-files", "touched-files", "uncommitted-dirty-files", "modified-lockfiles-and-assets", "active-background-processes", "running-subagents", "uncommitted-diff", "uncommitted-state-unavailable", "recent-context-summarized"];
 const APPENDED_START = new RegExp(`\\n\\n<(?:${APPENDED_STATE.join("|")})\\b`, "i");
 
 /** Remove only whole reserved blocks outside fenced examples; inline mentions are ordinary prose. */
@@ -115,12 +115,14 @@ export interface CheckpointState {
   recentCoverage?: RecentCoverage;
   cachedRecentCoverage?: RecentCoverage;
   rootDir?: string;
+  /** The formatted block of the user's own messages. */
+  userMessages?: string;
 }
 
 export function buildCheckpoint(
-  facts: Omit<SessionFacts, "workDirs">,
+  facts: Omit<SessionFacts, "workDirs" | "recentUserTexts">,
   git: GitEngineeringState,
-  { backgroundProcesses = [], runningSubagents = [], subagentsVerified = true, recentCoverage, cachedRecentCoverage, rootDir }: CheckpointState = {},
+  { backgroundProcesses = [], runningSubagents = [], subagentsVerified = true, recentCoverage, cachedRecentCoverage, rootDir, userMessages = "" }: CheckpointState = {},
 ): Checkpoint {
   const previousSummary = facts.previousSummary ? semanticSummary(facts.previousSummary) : undefined;
   const longPrevious = Boolean(previousSummary && previousSummary.length > LONG_PREVIOUS_SUMMARY_CHARS);
@@ -138,7 +140,7 @@ export function buildCheckpoint(
   sections.push(previousSummary ? SMART_COMPACTION_UPDATE_PROMPT : SMART_COMPACTION_INITIAL_PROMPT);
   if (longPrevious) sections.push(LONG_SUMMARY_NUDGE);
 
-  const appendix = formatFileOperationsXml({
+  const appendix = userMessages + formatFileOperationsXml({
     readFiles: facts.readFiles,
     touchedModifiedFiles: facts.modifiedFiles,
     activeDirtyFiles: git.files.map((file) => file.path),

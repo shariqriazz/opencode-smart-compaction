@@ -11,6 +11,7 @@ The plugin registers OpenCode 2 session hooks for `compaction`, `context`, and `
 - `src/model-limits.ts`: one cached model-limit lookup shared by cache reuse and the threshold watcher.
 - `src/prompt.ts`: the checkpoint prompts, protected-fact extraction, and file-state formatting.
 - `src/git-state.ts`: dirty files and a bounded diff with untracked-file previews. Also finds other repositories the session worked in, from shell `workdir`s and changed files.
+- `src/user-messages.ts`: carries the user's own messages across compactions, outside the summary.
 - `src/prefix.ts`: gives the cached summary request the same tools and system text as the last agent request.
 - `src/events.ts`: the single event-stream loop.
 - `src/shells.ts`: running shells per session.
@@ -69,6 +70,7 @@ OpenCode's own automatic compaction runs only at the model window minus `compact
 
 - **The plugin writes the summary.** OpenCode appends its own summary template after hooks run and rejects replies that don't use its headings. Supplying `event.result` is the only way to use the six-section format without fighting that template.
 - **Independent of Pi.** `src/prompt.ts` and `src/git-state.ts` began as adaptations of the Pi extension's `prompt.ts` and `engine.ts`, but the plugin is maintained on its own and its checkpoint format follows OpenCode's needs.
+- **User messages are carried, not summarized.** Each compaction rewrites the last summary, so standing instructions fade a little every time. In an audit of about 100 real checkpoints, serious losses rose from about one in five instructions after the first compaction to about half after more than five. The plugin therefore appends the user's typed messages in a `user-messages` block and reads them back from the previous checkpoint next time. Plugins can't list a session's full history, so sessions compacted before this existed only carry messages from then on, and a compaction written by OpenCode itself starts the list over.
 - **Size budget.** OpenCode keeps recent turns verbatim beside the checkpoint, so the prompt asks for at most about 1,500 words, keeps an updated summary near the previous one's length, and tells the model not to repeat the appended file lists and diff.
 - **Fail open.** When every attempt fails or is incomplete, `event.result` stays unset, so OpenCode compacts with its own prompt and its own size handling. Pi cancels compaction instead; in OpenCode a cancelled automatic compaction would leave the session at its limit.
 - **No runtime dependencies.** The plugin imports only OpenCode types. `Plugin.define` is an identity function, so the default export is a plain object checked with `satisfies Plugin.Plugin`.

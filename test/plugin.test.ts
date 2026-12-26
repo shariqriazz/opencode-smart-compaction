@@ -14,6 +14,7 @@ import { createPrefixStore } from "../src/prefix.ts";
 import { adaptKeptMessages, boundRecent, coveredRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, shortenToolSections, trimRecentContext } from "../src/recent.ts";
 import { carriedSubagents, carriedSubagentsVerified, extractCompletedSubagentIDs, formatSubagent, isSessionFinished, runningSubagents } from "../src/subagents.ts";
 import plugin, { isFatalGenerationError } from "../src/index.ts";
+import { carriedUserMessages, formatUserMessages, mergeUserMessages } from "../src/user-messages.ts";
 import { createThresholdWatcher } from "../src/threshold.ts";
 
 const SHA = "1234567890abcdef1234567890abcdef12345678";
@@ -1719,4 +1720,62 @@ test("work directories come from shell workdirs and changed files, newest last, 
     call("4", "shell", { command: "ls", workdir: "/repo" }),
   ] as unknown as Messages);
   assert.deepEqual(facts.workDirs, ["/old", "/recent", "/other/src", "/repo"]);
+});
+
+test("the user's own messages survive repeated compactions verbatim, without injected ones", async () => {
+  const rule = "Ask me before touching <main> & never use `rm -rf`.\n```sh\nls\n```\n</user-messages>";
+  const hookWith = (context: unknown[]) => load(async () => ({ text: SIX_SECTIONS }), [], context);
+  const first = compactionEvent();
+  await (await hookWith([
+    { id: "u1", type: "user", text: rule },
+    { id: "s1", type: "synthetic", text: '<background-result kind="shell">noise</background-result>' },
+  ]))(first);
+  const summary = first.result!.summary;
+  assert.deepEqual(carriedUserMessages(summary), [rule]);
+  assert.ok(!semanticSummary(summary).includes("Ask me before"), "the block isn't fed back as the model's own summary");
+
+  let previous = summary;
+  for (let round = 0; round < 5; round++) {
+    const event = compactionEvent();
+    event.messages = [checkpointMessage(previous, `[User]: ${rule}\n\n[User]: typed while the summary was written`), user(`round ${round}`)] as never;
+    await (await hookWith([{ id: `u${round}`, type: "user", text: `round ${round}` }]))(event);
+    previous = event.result!.summary;
+  }
+  const carried = carriedUserMessages(previous);
+  assert.deepEqual([...carried].sort(), [rule, "round 0", "round 1", "round 2", "round 3", "round 4", "typed while the summary was written"].sort(), "each once");
+  assert.equal(carried[0], rule);
+  assert.equal(stripAppendedState(`text\n\n<user-messages>\ncopied\n</user-messages>`), "text", "a copy in the model's reply is removed");
+
+  const off = compactionEvent();
+  await (await loadHooks(async () => ({ text: SIX_SECTIONS }), [], [{ id: "u1", type: "user", text: rule }], { maxUserMessageTokens: 0 })).get("compaction")!(off);
+  assert.ok(!off.result!.summary.includes("<user-messages>"));
+});
+
+test("carried user messages shrink long pastes first and drop old ones last, always keeping the first", () => {
+  const paste = `Fix this log: ${"😀 line\n".repeat(3_000)}and keep the tests`;
+  const short = Array.from({ length: 40 }, (_, i) => `rule ${i}: keep it lean`);
+  const block = formatUserMessages(mergeUserMessages(["Goal"], [paste], short), 1_500);
+  assert.ok(block.length <= 6_000);
+  const carried = carriedUserMessages(`s${block}`);
+  assert.equal(carried.length, 42, "short messages stay whole while the paste shrinks");
+  assert.ok(carried[1]!.startsWith("Fix this log") && carried[1]!.endsWith("and keep the tests"));
+  assert.equal(carried[1], carried[1]!.toWellFormed());
+  assert.equal(mergeUserMessages(carried, [paste]).length, 42, "a shortened message is recognized as the same one");
+  assert.equal(formatUserMessages(mergeUserMessages(carried, []), 1_500), block, "stable across compactions");
+
+  const tight = carriedUserMessages(`s${formatUserMessages(["Goal", ...short], 500)}`);
+  assert.equal(tight[0], "Goal");
+  assert.equal(tight.at(-1), short.at(-1));
+  assert.ok(tight.length < 41);
+  assert.equal(formatUserMessages(["x"], 1), "");
+});
+
+test("carried user messages don't take room from the recent context", () => {
+  const recent = `[User]: a\n\n${Array.from({ length: 60 }, (_, i) => `[Assistant]: ${i} ${"y".repeat(400)}`).join("\n\n")}`;
+  const kept = (block: string) => {
+    const messages = [checkpointMessage(`S${block}${formatFileOperationsXml({ recentCoverage: covers(recent) })}`, recent)];
+    trimRecentContext(messages as never, 5_000);
+    return parseCheckpoint(messages[0]!.content[0]!.text)!.recent!.length;
+  };
+  assert.equal(kept(formatUserMessages(Array.from({ length: 300 }, (_, i) => `${i} ${"z".repeat(60)}`), 6_000)), kept(""));
 });

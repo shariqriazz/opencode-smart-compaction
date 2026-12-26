@@ -40,6 +40,7 @@ The model writes six sections:
 
 The plugin then appends what the model doesn't write:
 
+- **Your own messages**, word for word and oldest first, so standing instructions survive any number of compactions. They are limited to about 6,000 tokens: long pastes are shortened first, then the oldest messages after the first one are left out.
 - **Retained identifiers** the summary dropped, under `### Retained Identifiers`.
 - **Files** the session read or changed, accumulated across compactions.
 - **Git state:** dirty files and lockfile/generated-asset changes (each capped at 60, with omission counts) and a bounded diff of uncommitted work. Untracked symlinks are never followed; a diff that is too large or unavailable is noted without losing the file inventory. A clean worktree adds nothing. When the session's own directory isn't a repository, the one it worked in most recently is used; up to two more with uncommitted files are listed by absolute path.
@@ -93,6 +94,7 @@ OpenCode installs it from npm on the next start. It needs OpenCode 2.0.26 or lat
 - `thresholdMode`: `hybrid` (default, whichever comes first), `percent`, `hard`, or `off` to leave timing to OpenCode alone. After each model step, the plugin compares the context that step used with the threshold and, once it is reached, requests a compaction, which OpenCode runs before the next step.
 - `thresholdPercent` (default `95`) and `hardLimitTokens` (default `600000`).
 - `cacheReuse` (default `true`): try the cached path first. Set `false` to always use the bounded transcript.
+- `maxUserMessageTokens` (default `6000`): budget for your own messages carried across compactions, estimated as characters divided by four. `0` turns this off.
 - `maxRecentTokens` (default `20000`): maximum recent-context size in each request, estimated as characters divided by four. When the kept turns are larger, long tool calls and outputs are shortened to their beginning and end first (the newest six keep the most); if that isn't enough, the oldest turns are dropped with a note. User and assistant text is never shortened. Only checkpoints marked as covering those turns are shortened, and the cut is deterministic, so it doesn't break the prompt cache. Set `0` to disable trimming and the extra summary coverage of kept turns.
 
 OpenCode's own automatic compaction still runs at the model window minus `compaction.buffer` (15% of the window by default since OpenCode 2.1, 10% before), and it fires first when that is lower than the plugin's threshold. For the 95% threshold to apply, set `compaction.buffer` below 5% of your smallest model window; `8000` works for windows of 200,000 tokens and up. OpenCode's own trigger then remains a backstop. Other compaction settings:

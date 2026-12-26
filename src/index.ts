@@ -8,6 +8,7 @@ import { createPrefixStore } from "./prefix.ts";
 import { adaptKeptMessages, coveredRecent, keptMessages, readMaxRecentTokens, trimRecentContext } from "./recent.ts";
 import { parseCheckpoint, readSessionFacts } from "./session.ts";
 import { createShellTracker } from "./shells.ts";
+import { carriedUserMessages, formatUserMessages, mergeUserMessages, readMaxUserMessageTokens } from "./user-messages.ts";
 import {
   carriedSubagents,
   carriedSubagentsVerified,
@@ -87,6 +88,7 @@ export default {
   async setup(ctx) {
     const shells = createShellTracker();
     const maxRecentTokens = readMaxRecentTokens(ctx.options);
+    const maxUserMessageTokens = readMaxUserMessageTokens(ctx.options);
     const cacheReuse = ctx.options.cacheReuse !== false;
     const cache = createCacheTracker();
     const limits = createModelLimits(ctx);
@@ -148,7 +150,13 @@ export default {
           activeSubagents = checked.filter((s): s is NonNullable<typeof s> => s !== undefined);
         }
         const subagentLines = activeSubagents.map(formatSubagent);
+        // Stored messages tell the user's own words from injected ones, which share the user role in the request.
+        const typed = context
+          ? context.flatMap((message) => (message.type === "user" ? [message.text] : []))
+          : facts.userTexts.filter((text) => !text.startsWith("<"));
+        const userMessages = mergeUserMessages(carriedUserMessages(facts.previousSummary), facts.recentUserTexts, typed);
         const stateArgs = {
+          userMessages: formatUserMessages(userMessages, maxUserMessageTokens),
           backgroundProcesses: shells.running(event.sessionID),
           runningSubagents: subagentLines,
           subagentsVerified: context !== undefined,

@@ -9,9 +9,10 @@
  */
 
 import type { SessionCompaction } from "@opencode/plugin/promise/session";
-import { CHECKPOINT_OPEN, parseCheckpoint, RECENT_CLOSE, RECENT_OPEN, coveredChars, recentDigest, storedRecent, truncateHeadAndTail } from "./session.ts";
+import { appendedBlock, CHECKPOINT_OPEN, parseCheckpoint, RECENT_CLOSE, RECENT_OPEN, coveredChars, recentDigest, storedRecent, truncateHeadAndTail } from "./session.ts";
 import type { RecentCoverage } from "./prompt.ts";
 import type { ContextMessage } from "./subagents.ts";
+import { USER_MESSAGES_TAG } from "./user-messages.ts";
 
 type Message = SessionCompaction["messages"][number];
 
@@ -263,7 +264,9 @@ export function trimRecentContext(messages: Message[], maxTokens: number): numbe
       const recentEnd = part.text.lastIndexOf(RECENT_CLOSE);
       if (recentStart === -1 || recentEnd <= recentStart) return part;
       const parsedSummary = parseCheckpoint(part.text)?.summary;
-      const summaryTokens = Math.ceil((parsedSummary?.length ?? 0) / CHARS_PER_TOKEN);
+      // Carried user messages have their own budget and don't take room from the recent context.
+      const carriedChars = appendedBlock(parsedSummary, USER_MESSAGES_TAG)?.length ?? 0;
+      const summaryTokens = Math.ceil(((parsedSummary?.length ?? 0) - carriedChars) / CHARS_PER_TOKEN);
       const effectiveMaxTokens = Math.min(
         maxTokens,
         Math.max(Math.min(4_000, maxTokens), maxTokens - Math.max(0, summaryTokens - 4_000)),

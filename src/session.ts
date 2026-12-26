@@ -50,6 +50,8 @@ function newestPaths(paths: Iterable<string>, limit: number): string[] {
 
 export interface SessionFacts {
   userTexts: string[];
+  /** User turns in the previous checkpoint's recent context. */
+  recentUserTexts: string[];
   previousSummary?: string;
   readFiles: string[];
   modifiedFiles: string[];
@@ -238,7 +240,7 @@ function stringField(input: unknown, key: string): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-const unescapeXml = (text: string) =>
+export const unescapeXml = (text: string) =>
   text
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -246,9 +248,14 @@ const unescapeXml = (text: string) =>
     .replace(/&apos;/g, "'")
     .replace(/&amp;/g, "&");
 
+/** The text of a block the plugin appended to a previous checkpoint. */
+export function appendedBlock(summary: string | undefined, name: string): string | undefined {
+  return summary?.match(new RegExp(`\\n${tag(name)}\\n([\\s\\S]*?)\\n${tag(name, true)}`))?.[1];
+}
+
 /** A list the plugin appended to a previous checkpoint, so file activity and running subagents carry across compactions. */
 export function appendedList(summary: string | undefined, name: string): string[] {
-  const block = summary?.match(new RegExp(`\\n${tag(name)}\\n([\\s\\S]*?)\\n${tag(name, true)}`))?.[1];
+  const block = appendedBlock(summary, name);
   return block ? block.split("\n").map(unescapeXml).filter(Boolean) : [];
 }
 
@@ -269,6 +276,7 @@ function recentToolCalls(recent: string): Array<{ name: string; input: unknown }
 export function readSessionFacts(messages: readonly Message[], options?: { compact?: boolean }): SessionFacts {
   const compact = options?.compact ?? false;
   const userTexts: string[] = [];
+  let recentTexts: string[] = [];
   const lines: string[] = [];
   const failed = new Set<string>();
   const calls: Array<{ id?: string; name: string; input: unknown }> = [];
@@ -285,7 +293,8 @@ export function readSessionFacts(messages: readonly Message[], options?: { compa
       if (checkpoint !== undefined) {
         previousSummary = checkpoint.summary ?? previousSummary;
         if (checkpoint.recent) {
-          userTexts.push(...recentUserTexts(checkpoint.recent));
+          recentTexts = recentUserTexts(checkpoint.recent);
+          userTexts.push(...recentTexts);
           calls.push(...recentToolCalls(checkpoint.recent));
           const newer = checkpoint.recent.slice(coveredChars(checkpoint.summary, checkpoint.recent)).trim();
           if (newer) lines.push(newer);
@@ -332,6 +341,7 @@ export function readSessionFacts(messages: readonly Message[], options?: { compa
   const modifiedFiles = newestPaths(modified, MAX_MODIFIED_FILES);
   return {
     userTexts,
+    recentUserTexts: recentTexts,
     previousSummary,
     readFiles: newestPaths([...read].filter((file) => !modifiedFiles.includes(file)), MAX_READ_FILES),
     modifiedFiles,

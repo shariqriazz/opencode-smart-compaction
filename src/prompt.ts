@@ -11,14 +11,14 @@ The successor agent will rely SOLELY on your summary to resume complex engineeri
 CRITICAL DIRECTIVES:
 1. Preserve exact file paths, shell commands, and error messages verbatim.
 2. Include short verbatim code snippets (the key changed lines) for in-flight edits that are not yet committed. Never quote files that were only read or left unchanged; the successor can re-read them.
-3. Explicitly maintain all user-stated negative constraints (e.g., "do not modify X", "never use Y").
+3. Keep every user instruction that is still in force, with its conditions: how to work (when to ask, what to verify, which tools or models, delegation), limits ("do not modify X"), preferences, and approvals already given. Retire one only when the user replaced or withdrew it.
 4. Preserve exact user-provided credentials, keys, tokens, ports, and configuration parameters needed for session continuity.
 5. Preserve all opaque identifiers exactly as written without shortening, truncation, or reconstruction—including full 40-character Git commit SHAs, UUIDs, session IDs, hostnames, IPs, ports, database tables, and URLs.
 6. Closed Historical Record: Items recorded under "Done" are closed historical milestones. The successor agent must never re-execute past completed or destructive operations.
 ${TRANSCRIPT_DIRECTIVE}
 8. Every value inside <protected-facts> is mandatory and must appear verbatim in the summary.
 9. Budget: the summary shares the context window with the recent conversation that follows it. Aim for at most ~1,500 words; prefer one dense line over a paragraph.
-10. Read/touched file lists, dirty files, running shells and background subagents, and the uncommitted diff are appended automatically after your summary. Do not reproduce them; mention paths only where they carry meaning.
+10. The user's own messages, read/touched file lists, dirty files, running shells and background subagents, and the uncommitted diff are appended automatically after your summary. Do not reproduce them; mention paths only where they carry meaning. Do state where each user request stands (done, open, or replaced), because the appended messages don't.
 11. Keep epistemic status clear: separate what the user decided from what was only proposed, and what was verified (tests run, output seen) from what is assumed or unchecked. Do not turn proposals into commitments, reports into verified results, partial checks into verified correctness, or historical evidence into current proof. Prefer referencing durable sources of truth (files, artifacts, specs) over duplicating their contents.`;
 
 export const SMART_COMPACTION_INITIAL_PROMPT = `Analyze the conversation in the <conversation> tags above and produce a structured context checkpoint summary.
@@ -27,7 +27,7 @@ Use this EXACT format and include all 6 numbered section headings:
 
 ## 1. Primary Goal & Nuanced Intent
 - **Objective**: Detailed statement of what the user is trying to accomplish.
-- **Constraints & Preferences**: All explicit user constraints, negative rules (quote exact wording), styling conventions, and architectural boundaries (or "(none)").
+- **Constraints & Preferences**: Every user instruction still in force: how to work, limits (quote exact wording), approvals given, styling conventions, and architectural boundaries (or "(none)").
 
 ## 2. Progress Ledger
 ### Done
@@ -63,7 +63,7 @@ Synthesize the new turns into the existing summary using an intelligent Delta-Me
 
 HIERARCHICAL RETENTION RULES:
 1. IMMUTABLE CORE (Never Drop):
-   - Preserve the user's original objective, all explicit negative constraints ("never do X"), and core architectural decisions from <previous-summary>.
+   - Preserve the user's original objective, every standing user instruction (how to work, limits, preferences, approvals given), and core architectural decisions from <previous-summary>.
    - Preserve all active user-provided keys, tokens, credentials, and full opaque identifiers (full commit SHAs, UUIDs, hostnames, IPs, ports, URLs).
 2. ACTIVE FRONTIER (High Detail):
    - Provide verbatim code snippets of current in-flight edits and latest patches.
@@ -79,7 +79,7 @@ Use this EXACT format with all 6 numbered section headings:
 
 ## 1. Primary Goal & Nuanced Intent
 - **Objective**: [Preserve initial goal, add new objectives if scope expanded]
-- **Constraints & Preferences**: [Preserve all existing constraints, verbatim negative rules, and necessary credentials, add newly stated ones]
+- **Constraints & Preferences**: [Preserve all standing instructions, verbatim limits, and necessary credentials; add newly stated ones]
 
 ## 2. Progress Ledger
 ### Done
@@ -121,7 +121,7 @@ export function cachedCompactionPrompt(hasPrevious: boolean, protectedBlock?: st
   return [
     system,
     "Summarize the ENTIRE conversation above, including the most recent turns.",
-    "Blocks appended after a checkpoint's summary (read/touched file lists, dirty files, lockfiles/assets, diff, running shells/subagents, and the recent-context-summarized marker) are regenerated automatically and must not be copied.",
+    "Blocks appended after a checkpoint's summary (user messages, read/touched file lists, dirty files, lockfiles/assets, diff, running shells/subagents, and the recent-context-summarized marker) are regenerated automatically and must not be copied.",
     ...(protectedBlock ? [protectedBlock] : []),
     instructions,
     ...(nudge ? [nudge] : []),
